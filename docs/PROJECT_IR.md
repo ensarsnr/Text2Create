@@ -313,7 +313,7 @@ A change set contains the records the change was derived from (`inputs`) and an 
 
 1. The operations are applied in order to a copy of the project.
 2. The core allocates the identifier of every new record and of one provenance record for the change set, and its timestamp, through injected identifier and clock interfaces.
-3. The core maintains `rev`, `created`, `modified`, and every `by` field. A record changed by a change set gets one new revision, whatever the number of operations.
+3. The core maintains `rev`, `created`, `modified`, and every `by` field. A record changed by a change set gets one new revision, whatever the number of operations. A change set that would increase a revision beyond the highest possible value is rejected (`RevisionOverflow`), because a revision never names two different contents.
 4. Entity payloads are normalized by their domain codecs, and the copy must pass the same checks as a loaded project, including every [invariant](#invariants).
 5. Only then does the copy replace the project. On any error the project is unchanged.
 

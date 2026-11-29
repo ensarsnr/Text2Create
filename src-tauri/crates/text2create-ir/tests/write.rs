@@ -759,3 +759,77 @@ fn change_sets_serialize_for_the_journal() {
     assert_eq!(ChangeSet::from_json(&json).unwrap(), set);
     let _: RequirementId = id("req", 11).parse().unwrap();
 }
+
+/// The example fixture with the revision of the project information
+/// (`entity` = `None`) or of an entity set to `rev`.
+fn example_with_revision(entity: Option<&str>, rev: u32) -> Harness {
+    Harness::new(
+        common::mutate(|value| match entity {
+            None => value["project"]["provenance"]["rev"] = json!(rev),
+            Some(entity) => {
+                for e in value["entities"].as_array_mut().unwrap() {
+                    if e["id"] == entity {
+                        e["provenance"]["rev"] = json!(rev);
+                    }
+                }
+            }
+        })
+        .unwrap(),
+    )
+}
+
+fn edit_entity(entity: &str) -> Value {
+    json!({"op": "edit_entity", "entity": {"id": entity}, "name": "Renamed",
+           "data": {"label": "Right bracket", "size": 14, "tolerance": null}})
+}
+
+#[test]
+fn a_revision_that_cannot_be_increased_rejects_the_change_set() {
+    let entity = id("ent", 22);
+    let project = id("prj", 1);
+    let set_info = json!({"op": "set_project_info", "name": "Renamed", "description": null});
+    for (record, target, operation) in [
+        (Some(entity.as_str()), &entity, edit_entity(&entity)),
+        (None, &project, set_info),
+    ] {
+        // One below the limit: the change reaches the highest revision.
+        let mut h = example_with_revision(record, u32::MAX - 1);
+        h.ok(&user(), json!([operation.clone()]));
+        let document = h.project.document();
+        let rev = match record {
+            None => document.project.provenance.rev,
+            Some(_) => {
+                document
+                    .entities
+                    .iter()
+                    .find(|e| e.id.to_string() == *target)
+                    .unwrap()
+                    .provenance
+                    .rev
+            }
+        };
+        assert_eq!(rev, u32::MAX);
+
+        // At the limit, the whole change set is rejected, also the valid
+        // operation before it, and the project is unchanged.
+        let mut h = example_with_revision(record, u32::MAX);
+        let before = h.canonical();
+        let error = h.rejected(
+            &user(),
+            json!([{"op": "edit_requirement", "requirement": {"id": id("req", 14)},
+                    "kind": "constraint", "priority": "should", "title": "Edited",
+                    "statement": "Edited.", "origin": {"type": "user", "quote": "Edit it."},
+                    "acceptance": []}, operation]),
+        );
+        assert_eq!(
+            error.kind,
+            WriteErrorKind::RevisionOverflow {
+                record: target.clone()
+            }
+        );
+        // Records are bumped by their operation, the project information
+        // when the change set is finished.
+        assert_eq!(error.operation, record.map(|_| 1));
+        assert_eq!(h.canonical(), before);
+    }
+}
