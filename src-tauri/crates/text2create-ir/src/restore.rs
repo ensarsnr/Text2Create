@@ -10,6 +10,7 @@ use crate::project::{LoadError, Project, parse_document};
 use crate::source::Source;
 use crate::write::{WriteEnv, provenance_record, sort};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 
 /// The identifier of a record that has a revision and can be removed by a
 /// rollback: a requirement, entity, artifact, link, or plan.
@@ -75,6 +76,10 @@ pub enum RestoreError {
     /// target state, ignoring letter case.
     #[error("user-owned artifact `{kept}` and artifact `{other}` have the same path")]
     PathConflict { kept: ArtifactId, other: ArtifactId },
+    /// A record that the restore changes already has the highest possible
+    /// revision, so a new revision would name two different contents.
+    #[error("record `{record}` has the highest possible revision")]
+    RevisionOverflow { record: String },
     /// The project already has the target state.
     #[error("the project already has the target state")]
     Unchanged,
@@ -99,6 +104,8 @@ impl Project {
     /// - Records that differ from the target state get its content,
     ///   `rev + 1`, and the new provenance record as `modified`. `created` is
     ///   kept, and records that do not change keep their provenance.
+    ///   A record already at the highest possible revision cannot change, so
+    ///   the restore is rejected with [`RestoreError::RevisionOverflow`].
     /// - Records the target state does not contain are removed, and records
     ///   it contains that the project no longer has return. A returning
     ///   record continues from its highest earlier revision, so a revision
@@ -150,12 +157,10 @@ impl Project {
             || target.domains != current.domains
         {
             project.provenance = RecordProvenance {
-                rev: current
-                    .project
-                    .provenance
-                    .rev
-                    .max(project.provenance.rev)
-                    .saturating_add(1),
+                rev: next_revision(
+                    current.project.provenance.rev.max(project.provenance.rev),
+                    &project.id,
+                )?,
                 created: current.project.provenance.created,
                 modified: provenance,
             };
@@ -172,11 +177,11 @@ impl Project {
                 target.requirements,
                 previous,
                 provenance,
-            ),
-            entities: restore_records(&current.entities, target.entities, previous, provenance),
+            )?,
+            entities: restore_records(&current.entities, target.entities, previous, provenance)?,
             artifacts,
-            links: restore_records(&current.links, target.links, previous, provenance),
-            plans: restore_records(&current.plans, target.plans, previous, provenance),
+            links: restore_records(&current.links, target.links, previous, provenance)?,
+            plans: restore_records(&current.plans, target.plans, previous, provenance)?,
             // Validation results are immutable, so they are taken as they are.
             validations: target.validations,
         };
@@ -207,7 +212,7 @@ impl Project {
 
 /// A record with a revision.
 trait Revised: Clone + PartialEq {
-    type Id: Copy + Ord + Into<RevisedRecord>;
+    type Id: Copy + Ord + Display + Into<RevisedRecord>;
     fn id(&self) -> Self::Id;
     fn provenance(&self) -> &RecordProvenance;
     fn provenance_mut(&mut self) -> &mut RecordProvenance;
@@ -245,7 +250,7 @@ fn restore_records<T: Revised>(
     target: Vec<T>,
     previous: &PreviousRevisions,
     provenance: ProvenanceId,
-) -> Vec<T> {
+) -> Result<Vec<T>, RestoreError> {
     let current: BTreeMap<T::Id, &T> = current.iter().map(|r| (r.id(), r)).collect();
     target
         .into_iter()
@@ -255,7 +260,7 @@ fn restore_records<T: Revised>(
                 let mut same = record.clone();
                 *same.provenance_mut() = old.provenance().clone();
                 if same == *old {
-                    return same;
+                    return Ok(same);
                 }
             }
             let highest = previous
@@ -264,11 +269,11 @@ fn restore_records<T: Revised>(
                 .max(old.map_or(0, |o| o.provenance().rev));
             let created = old.map_or(record.provenance().created, |o| o.provenance().created);
             *record.provenance_mut() = RecordProvenance {
-                rev: highest.saturating_add(1),
+                rev: next_revision(highest, &record.id())?,
                 created,
                 modified: provenance,
             };
-            record
+            Ok(record)
         })
         .collect()
 }
@@ -303,7 +308,7 @@ fn restore_artifacts(
         }
     }
     let others: Vec<Artifact> = target.into_iter().filter(|a| !is_user(a)).collect();
-    let mut artifacts = restore_records(&current.artifacts, others, previous, provenance);
+    let mut artifacts = restore_records(&current.artifacts, others, previous, provenance)?;
     for user in &kept {
         let path = folded(user.path.as_str());
         if let Some(other) = artifacts.iter().find(|a| folded(a.path.as_str()) == path) {
@@ -315,6 +320,16 @@ fn restore_artifacts(
     }
     artifacts.extend(kept.into_iter().cloned());
     Ok(artifacts)
+}
+
+/// The revision after `highest`. A revision is never reused, so the highest
+/// possible revision cannot be followed.
+fn next_revision(highest: u32, record: &impl Display) -> Result<u32, RestoreError> {
+    highest
+        .checked_add(1)
+        .ok_or_else(|| RestoreError::RevisionOverflow {
+            record: record.to_string(),
+        })
 }
 
 /// Paths that differ only in letter case name one file on the default macOS

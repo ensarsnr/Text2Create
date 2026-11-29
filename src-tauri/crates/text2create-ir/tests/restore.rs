@@ -1,12 +1,13 @@
-//! Restoring an earlier state (ADR-0018): content, provenance and revisions,
-//! `user`-owned artifacts, permissions, and rejected targets. Every rejection
+//! Restoring an earlier state (ADR-0018): content, provenance and revisions
+//! including their limit, `user`-owned artifacts, permissions, and rejected
+//! targets. Every rejection
 //! is checked to leave the project byte-identical (see `restore`).
 
 mod common;
 
 use common::{EXAMPLE, Harness, digest, id, model, read, system, text, tool, user};
 use serde_json::{Value, json};
-use text2create_ir::ids::{ArtifactId, ProvenanceId, RecordRef, RequirementId};
+use text2create_ir::ids::{ArtifactId, EntityId, ProvenanceId, RecordRef, RequirementId};
 use text2create_ir::model::{Activity, Actor, Artifact, RecordProvenance};
 use text2create_ir::source::Source;
 use text2create_ir::{
@@ -630,6 +631,70 @@ fn unknown_or_invalid_targets_are_rejected() {
         matches!(&error, RestoreError::Invalid(LoadError::Invariant(e)) if e.rule == Rule::ProvenanceResolves),
         "{error}"
     );
+}
+
+/// The project with the revision of `record` set to `rev`.
+fn with_revision(project: &Project, record: &str, rev: u32) -> Project {
+    let mut value: Value = serde_json::from_str(&project.to_canonical_json()).unwrap();
+    let mut found = false;
+    if value["project"]["id"] == record {
+        value["project"]["provenance"]["rev"] = json!(rev);
+        found = true;
+    }
+    for collection in ["requirements", "entities", "artifacts", "links", "plans"] {
+        for r in value[collection].as_array_mut().unwrap() {
+            if r["id"] == record {
+                r["provenance"]["rev"] = json!(rev);
+                found = true;
+            }
+        }
+    }
+    assert!(found, "no record `{record}`");
+    common::load(&bytes(&value)).unwrap()
+}
+
+#[track_caller]
+fn assert_overflow(error: RestoreError, record: &str) {
+    assert!(
+        matches!(&error, RestoreError::RevisionOverflow { record: r } if r == record),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_revision_that_cannot_be_increased_is_rejected() {
+    for record in [id("prj", 1), id("req", 14)] {
+        // One below the limit: the restore reaches the highest revision.
+        let mut s = scenario();
+        s.h.project = with_revision(&s.h.project, &record, u32::MAX - 1);
+        restored(&mut s.h, s.first, &s.target);
+        assert_eq!(provenance_of(&s.h.project, &record).rev, u32::MAX);
+
+        // At the limit, nothing is changed.
+        let mut s = scenario();
+        s.h.project = with_revision(&s.h.project, &record, u32::MAX);
+        let error = rejected(&mut s.h, s.first, &s.target);
+        assert_overflow(error, &record);
+    }
+
+    // The highest revision can also come from the target state or the history.
+    let mut s = scenario();
+    let mut target = state_value(&s.target_project);
+    target["project"]["provenance"]["rev"] = json!(u32::MAX);
+    let error = rejected(&mut s.h, s.first, &bytes(&target));
+    assert_overflow(error, &id("prj", 1));
+
+    let mut previous = PreviousRevisions::new();
+    let entity: EntityId = id("ent", 22).parse().unwrap();
+    previous.record(entity, u32::MAX);
+    let error = restore(
+        &mut s.h,
+        &Source::user_restore(s.first),
+        &s.target,
+        &previous,
+    )
+    .unwrap_err();
+    assert_overflow(error, &id("ent", 22));
 }
 
 #[test]
