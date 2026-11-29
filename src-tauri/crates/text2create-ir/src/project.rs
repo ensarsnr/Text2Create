@@ -131,12 +131,7 @@ impl Project {
     /// Pipeline: size limit and strict JSON parsing, version checks, typed
     /// parsing, payload normalization, invariant checks.
     pub fn load(bytes: &[u8], registry: &DomainRegistry) -> Result<Self, LoadError> {
-        let raw = strict::parse(bytes)?;
-        check_versions(&raw, registry)?;
-        drop(raw);
-        // Parse the original bytes again so that errors report a line and column.
-        let document: ProjectDocument = crate::path::from_slice(bytes)
-            .map_err(|(path, error)| LoadError::Schema { path, error })?;
+        let document = parse_document(bytes, registry)?;
         let payload_references = normalize_payloads(&document, registry)?;
         invariants::check(&document, registry, &payload_references)?;
         Ok(Self { document })
@@ -170,6 +165,19 @@ impl Project {
             current != Some(&subject.digest)
         })
     }
+}
+
+/// The first steps of the loading pipeline: size limit and strict JSON
+/// parsing, version checks, and typed parsing.
+pub(crate) fn parse_document(
+    bytes: &[u8],
+    registry: &DomainRegistry,
+) -> Result<ProjectDocument, LoadError> {
+    let raw = strict::parse(bytes)?;
+    check_versions(&raw, registry)?;
+    drop(raw);
+    // Parse the original bytes again so that errors report a line and column.
+    crate::path::from_slice(bytes).map_err(|(path, error)| LoadError::Schema { path, error })
 }
 
 /// Checks `format` and the domain versions on the raw value, before typed

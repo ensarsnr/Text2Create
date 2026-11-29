@@ -3,8 +3,8 @@
 use crate::domain::{CORE_DOMAIN, DomainCodec, DomainRegistry};
 use crate::ids::{EntityId, ProvenanceId, RecordRef, TaskId};
 use crate::model::{
-    Actor, DecisionStatus, MAX_DIAGNOSTICS, PlanStatus, ProjectDocument, RecordProvenance,
-    RequirementStatus, TaskDisposition,
+    Activity, Actor, DecisionStatus, MAX_DIAGNOSTICS, PlanStatus, ProjectDocument,
+    RecordProvenance, RequirementStatus, TaskDisposition,
 };
 use crate::path::{FieldPath, Loc, ROOT};
 use crate::scalar::Kind;
@@ -29,11 +29,13 @@ pub enum Rule {
     TaskDependencies,
     /// 6. Tasks address only confirmed requirements.
     AddressesConfirmed,
-    /// 7. Every `by` field references a provenance record of the user.
+    /// 7. Every `by` field references a provenance record of the user, and
+    ///    every restore is made by the user.
     UserDecision,
     /// 8. Validation results reference a provenance record of a tool or the system.
     ValidationActor,
-    /// 9. References to provenance records resolve.
+    /// 9. References to provenance records resolve, including the target of
+    ///    a restore.
     ProvenanceResolves,
     /// 10. `rev` is at least 1.
     Revision,
@@ -300,6 +302,22 @@ pub(crate) fn check(
             )
         }
     };
+
+    // A restore is made by the user and names an existing provenance record.
+    let provenance_at = ROOT.key("provenance");
+    for (index, record) in doc.provenance.iter().enumerate() {
+        if let Activity::Restore { target } = &record.activity {
+            let at = provenance_at.index(index);
+            if !matches!(record.actor, Actor::User {}) {
+                return fail(
+                    Rule::UserDecision,
+                    &at.key("actor"),
+                    format_args!("restore `{}` must be made by the user", record.id),
+                );
+            }
+            provenance(&at.key("activity").key("target"), &record.id, *target)?;
+        }
+    }
 
     let project = ROOT.key("project");
     record_provenance(

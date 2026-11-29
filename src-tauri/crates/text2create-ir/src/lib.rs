@@ -7,7 +7,9 @@
 //! A validated project is obtained only through [`Project::load`],
 //! [`Project::create`], or [`Project::migrate`] (for documents written with an
 //! older format or domain version), and changed only through
-//! [`Project::apply`], the write path. `Project` has no other public mutators.
+//! [`Project::apply`], the write path, and [`Project::restore`], which returns
+//! the project to an earlier state on the user's request (ADR-0018).
+//! `Project` has no other public mutators.
 //! Every error that rejects data reports where the data is, as a
 //! [`FieldPath`].
 //!
@@ -38,6 +40,7 @@ mod migrate;
 pub mod model;
 mod path;
 mod project;
+mod restore;
 pub mod scalar;
 pub mod source;
 pub mod strict;
@@ -50,4 +53,5 @@ pub use migrate::{
 };
 pub use path::FieldPath;
 pub use project::{LoadError, Project};
+pub use restore::{PreviousRevisions, RestoreError, RevisedRecord};
 pub use write::{Applied, WriteEnv, WriteError, WriteErrorKind};
