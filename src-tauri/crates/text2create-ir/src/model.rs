@@ -143,6 +143,11 @@ pub enum Activity {
         from: u32,
         to: u32,
     },
+    /// The user restored the state after the change recorded by `target`
+    /// (ADR-0018). Only [`crate::Project::restore`] records this activity.
+    Restore {
+        target: ProvenanceId,
+    },
 }
 
 /// An input of a change, pinned to a revision or content digest where known.

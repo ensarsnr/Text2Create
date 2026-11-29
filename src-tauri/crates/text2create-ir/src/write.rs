@@ -102,6 +102,12 @@ impl Project {
         description: Option<Text<2000>>,
         env: &mut WriteEnv<'_>,
     ) -> Result<(Project, ProvenanceId), WriteError> {
+        if matches!(source.activity, Activity::Restore { .. }) {
+            return Err(WriteError {
+                operation: None,
+                kind: WriteErrorKind::NotPermitted("a new project cannot be a restore"),
+            });
+        }
         let provenance = ProvenanceId::from_uuid(env.ids.next_uuid());
         let record = provenance_record(provenance, source, Vec::new(), env.clock);
         let document = ProjectDocument {
@@ -270,6 +276,11 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
             operation: None,
             kind,
         };
+        if matches!(source.activity, Activity::Restore { .. }) {
+            return Err(error(WriteErrorKind::NotPermitted(
+                "a restore is applied only by `Project::restore`",
+            )));
+        }
         // The task of a task run must exist when the run is recorded.
         if let Activity::TaskRun { task, .. } = &source.activity
             && !record_exists(base, RecordRef::Task(*task))

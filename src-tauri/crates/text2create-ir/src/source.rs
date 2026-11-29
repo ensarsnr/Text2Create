@@ -6,7 +6,7 @@
 //! output. The trusted Rust code that knows where a change comes from picks
 //! the matching constructor.
 
-use crate::ids::{TaskId, TaskRunId};
+use crate::ids::{ProvenanceId, TaskId, TaskRunId};
 use crate::model::{Activity, Actor, ModelInvocation};
 use crate::scalar::{Text, Timestamp};
 use uuid::Uuid;
@@ -66,6 +66,12 @@ impl Source {
             Activity::TaskRun { task, run },
             None,
         )
+    }
+
+    /// The user restores the state after the change recorded by `target`.
+    /// Accepted only by [`crate::Project::restore`].
+    pub fn user_restore(target: ProvenanceId) -> Self {
+        Self::new(Actor::User {}, Activity::Restore { target }, None)
     }
 
     /// A component of Text2Create imported material on its own.

@@ -135,7 +135,7 @@ A provenance record has:
 | `id` | `prv_…` |
 | `at` | `Timestamp` |
 | `actor` | `user`, `model` (`provider`, `model`), `tool` (`name`, `version`), or `system` (`component`) |
-| `activity` | `user_edit`, `interpretation` (a model turned user input into structured records), `task_run` (`task`, `run`), `import`, or `migration` (`from`, `to`) |
+| `activity` | `user_edit`, `interpretation` (a model turned user input into structured records), `task_run` (`task`, `run`), `import`, `migration` (`from`, `to`), or `restore` (`target`: the provenance record of the restored state, see [History and Rollback](#history-and-rollback)) |
 | `inputs` | Records the change was derived from: `{ "record", "rev", "digest" }`, pinned to a revision or content digest where known |
 | `model` | For model involvement: digests of the prompt and the response, or `null` |
 
@@ -291,9 +291,9 @@ A loaded project satisfies all of the following:
 4. Link endpoints have record types allowed by the link rule.
 5. Task dependencies stay within their plan and are acyclic.
 6. Tasks address only confirmed requirements.
-7. Every `by` field (confirmed, rejected, superseded, accepted, approved, archived, skipped, cancelled) references a provenance record whose actor is the user.
+7. Every `by` field (confirmed, rejected, superseded, accepted, approved, archived, skipped, cancelled) references a provenance record whose actor is the user, and every provenance record with a `restore` activity has the user as actor.
 8. Validation results reference a provenance record whose actor is a tool or the system.
-9. References to provenance records (`created`, `modified`, `by`, and the provenance of content records and validation results) resolve. Provenance records that the current state no longer references are allowed and are kept, because provenance is append-only.
+9. References to provenance records (`created`, `modified`, `by`, the provenance of content records and validation results, and the `target` of a `restore` activity) resolve. Provenance records that the current state no longer references are allowed and are kept, because provenance is append-only.
 10. `rev` is at least 1.
 11. Entity payloads are in canonical form.
 12. `TaskRunId` references are not resolved in v1, because task runs are stored outside the IR.
@@ -303,11 +303,11 @@ Rules 6–8 are data integrity rules. They prevent, for example, a model-attribu
 
 ## Write Path
 
-A validated project is obtained only by loading or by creating a new project, and changed only by applying a **change set** ([#43](https://github.com/ensarsnr/Text2Create/issues/43)). The project has no other mutators.
+A validated project is obtained only by loading or by creating a new project, and changed only by applying a **change set** ([#43](https://github.com/ensarsnr/Text2Create/issues/43)) or, on the user's request, by restoring an earlier state ([History and Rollback](#history-and-rollback)). The project has no other mutators.
 
 A change set contains the records the change was derived from (`inputs`) and an ordered list of typed operations. It contains no actor, no identifiers of new records, and no timestamps. A change set that comes from outside Text2Create's own code, for example from a model response, is parsed with the strict JSON parser.
 
-**Source.** The source of a change is chosen by the trusted Rust code that knows where the change comes from, through one constructor per source: user edit, user import, model interpretation, model task run, tool task run, or system import. A source cannot be deserialized, so frontend command arguments, change sets, and model output cannot set the actor. The task of a task-run source must exist.
+**Source.** The source of a change is chosen by the trusted Rust code that knows where the change comes from, through one constructor per source: user edit, user import, model interpretation, model task run, tool task run, system import, or user restore. A source cannot be deserialized, so frontend command arguments, change sets, and model output cannot set the actor. The task of a task-run source must exist. A user restore source is accepted only by `Project::restore`, not by the write path or when creating a project.
 
 **Applying.** A change set is applied all or nothing:
 
@@ -341,7 +341,7 @@ Provenance records are only appended. An approval check (#26) can inspect the so
 
 ## History and Rollback
 
-Specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#14](https://github.com/ensarsnr/Text2Create/issues/14)); not implemented yet. The history is stored by `text2create-store`, outside the document; the IR core computes the rolled-back document without I/O.
+Specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#14](https://github.com/ensarsnr/Text2Create/issues/14)). The history is stored by `text2create-store`, outside the document; the IR core computes the rolled-back document without I/O. `Project::restore` implements the IR part; storing the history, rebuilding states from it, and restoring artifact files are not implemented yet.
 
 - **Granularity:** one history entry per saved change set, with its operations in their original order and the previous version of every record it changed.
 - **A rollback is a new change.** It is accepted only from the user and is not a change set operation. It keeps every provenance record and adds one with a `restore` activity that names the provenance record of the target state. This activity is added to format version 1 without a version change, because no version has been released.
@@ -349,6 +349,14 @@ Specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#1
 - **Two checks.** The target state rebuilt from the history must match the digest of the selected entry; an incomplete or damaged history or a mismatching digest stops the rollback before anything is changed. Then `user`-owned artifacts are kept, and the resulting final document must pass the complete loading checks. It is saved with its own history entry and digest, which can differ from the target entry's.
 - **`user`-owned artifacts are kept**, with their records, recorded content, and files, also when the target state does not contain them. Generated artifact files are restored from retained content, and only if they still match their recorded content.
 - **Limits:** states before the last migration cannot be restored, and effects of irreversible actions outside the project are not undone.
+
+`Project::restore` takes:
+
+- a source from `Source::user_restore`, which names the provenance record of the target state. That record must exist in the project;
+- the target state as canonical JSON with an empty provenance list (the state whose digest the history records). It is parsed with the strict parser and the version checks of loading, so a state that needs a migration is rejected, and it must belong to the same project;
+- `PreviousRevisions`: the highest revision of each requirement, entity, artifact, link, or plan in earlier states, from the history. It is used for records that return.
+
+The project information record also gets a new revision when its name, description, or the declared domains change. Validation results are immutable and are taken from the target state. For a record that exists in the project, `created` and `rev` come from the project, never from the target state. Keeping the `user`-owned artifacts is rejected if the target state records one of them as not `user`-owned, records a `user`-owned artifact that the project does not have, or contains another artifact whose path differs from a kept one only in letter case (ADR-0017). A target that leaves the project unchanged is rejected. On any error the project is unchanged.
 
 ## Unknown Data and Versions
 
