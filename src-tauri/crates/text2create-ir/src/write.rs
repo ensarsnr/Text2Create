@@ -26,6 +26,7 @@ use crate::scalar::{DomainId, Kind, Text};
 use crate::source::{Clock, IdGenerator, Source};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 use uuid::Uuid;
 
 /// What the core needs to apply a change: the available domains, and the
@@ -87,6 +88,10 @@ pub enum WriteErrorKind {
     Payload(DomainError),
     #[error(transparent)]
     Invariant(InvariantError),
+    /// A changed record already has the highest possible revision, so a new
+    /// revision would name two different contents.
+    #[error("record `{record}` has the highest possible revision")]
+    RevisionOverflow { record: String },
 }
 
 fn fail<T>(kind: WriteErrorKind) -> Result<T, WriteErrorKind> {
@@ -321,7 +326,8 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
             return Err(error(WriteErrorKind::UnusedTemp(temp.clone())));
         }
         if self.project_modified {
-            bump(&mut self.document.project.provenance, self.provenance);
+            let project = &mut self.document.project;
+            checked_bump(project.id, &mut project.provenance, self.provenance).map_err(error)?;
         }
         let record = provenance_record(
             self.provenance,
@@ -506,7 +512,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                 r.statement = statement.clone();
                 r.origin = origin.clone();
                 r.acceptance = acceptance.clone();
-                bump_if(touched, &mut r.provenance, prv);
+                bump_if(touched, r.id, &mut r.provenance, prv)?;
             }
             Operation::DecideRequirement {
                 requirement,
@@ -525,7 +531,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     RequirementDecision::Confirm => RequirementStatus::Confirmed { by: prv },
                     RequirementDecision::Reject => RequirementStatus::Rejected { by: prv },
                 };
-                bump_if(touched, &mut r.provenance, prv);
+                bump_if(touched, r.id, &mut r.provenance, prv)?;
             }
             Operation::SupersedeRequirement {
                 requirement,
@@ -550,7 +556,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     replacement,
                     by: prv,
                 };
-                bump_if(touched, &mut r.provenance, prv);
+                bump_if(touched, r.id, &mut r.provenance, prv)?;
             }
             Operation::AddEntity {
                 temp,
@@ -584,7 +590,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                 }
                 e.name = name.clone();
                 e.data = data;
-                bump_if(touched, &mut e.provenance, prv);
+                bump_if(touched, e.id, &mut e.provenance, prv)?;
             }
             Operation::DecideEntity { entity, decision } => {
                 self.require_user("only the user can accept or reject an entity")?;
@@ -595,7 +601,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     EntityDecision::Accept => DecisionStatus::Accepted { by: prv },
                     EntityDecision::Reject => DecisionStatus::Rejected { by: prv },
                 };
-                bump_if(touched, &mut e.provenance, prv);
+                bump_if(touched, e.id, &mut e.provenance, prv)?;
             }
             Operation::AddArtifact {
                 temp,
@@ -632,7 +638,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     size_bytes: *size_bytes,
                     provenance: prv,
                 });
-                bump_if(touched, &mut a.provenance, prv);
+                bump_if(touched, a.id, &mut a.provenance, prv)?;
             }
             Operation::AddLink { kind, from, to } => {
                 let from = self.resolve(from)?;
@@ -692,7 +698,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     }
                     (PlanDecision::Archive, _) => PlanStatus::Archived { by: prv },
                 };
-                bump_if(touched, &mut p.provenance, prv);
+                bump_if(touched, p.id, &mut p.provenance, prv)?;
             }
             Operation::SetTaskDisposition { task, disposition } => {
                 self.require_user("only the user can skip or cancel a task")?;
@@ -721,7 +727,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     TaskDecision::Skip => TaskDisposition::Skipped { by: prv },
                     TaskDecision::Cancel => TaskDisposition::Cancelled { by: prv },
                 };
-                bump_if(touched, &mut p.provenance, prv);
+                bump_if(touched, p.id, &mut p.provenance, prv)?;
             }
             Operation::RecordValidation {
                 temp,
@@ -781,10 +787,34 @@ pub(crate) fn bump(provenance: &mut RecordProvenance, by: ProvenanceId) {
     provenance.modified = by;
 }
 
-fn bump_if(touched: bool, provenance: &mut RecordProvenance, by: ProvenanceId) {
+/// The revision increment of the write path: a record at the highest
+/// possible revision cannot change.
+fn checked_bump(
+    record: impl Display,
+    provenance: &mut RecordProvenance,
+    by: ProvenanceId,
+) -> Result<(), WriteErrorKind> {
+    provenance.rev =
+        provenance
+            .rev
+            .checked_add(1)
+            .ok_or_else(|| WriteErrorKind::RevisionOverflow {
+                record: record.to_string(),
+            })?;
+    provenance.modified = by;
+    Ok(())
+}
+
+fn bump_if(
+    touched: bool,
+    record: impl Display,
+    provenance: &mut RecordProvenance,
+    by: ProvenanceId,
+) -> Result<(), WriteErrorKind> {
     if touched {
-        bump(provenance, by);
+        checked_bump(record, provenance, by)?;
     }
+    Ok(())
 }
 
 fn requirement_mut(document: &mut ProjectDocument, id: RequirementId) -> &mut Requirement {
