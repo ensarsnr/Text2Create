@@ -43,6 +43,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         previous TEXT NOT NULL,
         state_digest TEXT NOT NULL
     ) STRICT;",
+    // 3: retained artifact content (ADR-0018), keyed by its SHA-256 digest so
+    // that each content is stored once. Written in the same transaction as
+    // the save that records it. At most 64 MiB (`MAX_RETAINED_CONTENT`).
+    "CREATE TABLE content (
+        digest TEXT PRIMARY KEY CHECK (length(digest) = 71 AND digest GLOB 'sha256:*'),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 0 AND 67108864),
+        bytes BLOB NOT NULL CHECK (length(bytes) = size_bytes)
+    ) STRICT;",
 ];
 
 /// The schema version this build creates and reads.
@@ -226,6 +234,29 @@ mod tests {
         );
         let entries: i64 = connection
             .query_row("SELECT count(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn a_database_from_before_retained_content_gets_an_empty_content_table() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        transaction
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        run(&transaction, &MIGRATIONS[..2], 0).unwrap();
+        transaction.commit().unwrap();
+        assert!(table_columns(&connection, "content").is_empty());
+
+        migrate(&mut connection, Path::new("test")).unwrap();
+        assert_eq!(header(&connection).unwrap().1, SCHEMA_VERSION);
+        assert_eq!(
+            table_columns(&connection, "content"),
+            ["digest", "size_bytes", "bytes"]
+        );
+        let entries: i64 = connection
+            .query_row("SELECT count(*) FROM content", [], |r| r.get(0))
             .unwrap();
         assert_eq!(entries, 0);
     }

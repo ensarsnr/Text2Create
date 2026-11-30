@@ -31,9 +31,10 @@
 //!    replacing. The previous content is checked after the exchange and moved
 //!    back if it is not the expected content.
 //! 3. The target directory and `.staging/` are flushed to disk, and the content
-//!    record is saved. If either fails, the new file is removed or exchanged
-//!    back, and the changed directories are flushed again, so the file and the
-//!    record match again.
+//!    record is saved, together with the content itself, which is retained in
+//!    the database in the same transaction (see [`crate::content`]). If either
+//!    fails, the new file is removed or exchanged back, and the changed
+//!    directories are flushed again, so the file and the record match again.
 //!
 //! **Crashes.** If the process stops between steps, `.staging/` may keep a file
 //! named after the artifact. It is either unfinished new content or, after an
@@ -43,6 +44,7 @@
 //! recorded; [`OpenProject::check_artifacts`] reports it as changed, and
 //! writing the same content again records it without rewriting the file.
 
+use crate::content::Retain;
 use crate::{OpenProject, StoreError};
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
@@ -179,7 +181,9 @@ pub struct ArtifactFile {
 
 impl OpenProject {
     /// Writes an artifact's file and records its digest and size with
-    /// `record_artifact_content` through the write path.
+    /// `record_artifact_content` through the write path. Content up to
+    /// [`crate::MAX_RETAINED_CONTENT`] is also retained in the database
+    /// ([`OpenProject::retained_content`]).
     ///
     /// The source is the producer of the content and is recorded in its
     /// provenance record. Nothing is recorded unless the file is in place, and
@@ -263,7 +267,14 @@ impl OpenProject {
                     .map_err(|e| io_error(STAGING_DIRECTORY.to_owned(), e))
             })
             .map_err(StoreError::from)
-            .and_then(|()| self.commit(next, &changes, &applied));
+            .and_then(|()| {
+                let retain = Retain {
+                    digest: &digest,
+                    size_bytes,
+                    bytes: write.bytes,
+                };
+                self.commit(next, &changes, &applied, Some(retain))
+            });
         match saved {
             Ok(()) => {
                 placed.finish(&dirs);

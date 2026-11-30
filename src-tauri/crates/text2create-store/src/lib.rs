@@ -26,13 +26,17 @@
 #![forbid(unsafe_code)]
 
 mod artifacts;
+mod content;
 mod schema;
 
 pub use artifacts::{
     ArtifactCheck, ArtifactError, ArtifactFile, ArtifactStatus, ArtifactWrite, FILES_DIRECTORY,
     STAGING_DIRECTORY, WriteMode,
 };
+pub use content::MAX_RETAINED_CONTENT;
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
+
+use content::Retain;
 
 use artifacts::digest_bytes;
 
@@ -96,6 +100,10 @@ pub enum StoreError {
     Artifact(#[from] ArtifactError),
     #[error("the project was saved by another connection since it was opened; reopen it")]
     Conflict,
+    /// Content to retain does not have the digest or size it is recorded
+    /// with. Nothing was saved.
+    #[error("the content does not match its recorded digest `{}` or size", .0.as_str())]
+    ContentMismatch(Digest),
     /// The project or the available versions changed after the migration
     /// plan was made, so the approved plan no longer describes the migration.
     #[error("the project changed after the migration was approved; review the migration again")]
@@ -445,7 +453,7 @@ impl OpenProject {
         ids: &mut dyn IdGenerator,
     ) -> Result<Applied, StoreError> {
         let (next, applied) = self.prepare(source, changes, clock, ids)?;
-        self.commit(next, changes, &applied)?;
+        self.commit(next, changes, &applied, None)?;
         Ok(applied)
     }
 
@@ -513,14 +521,18 @@ impl OpenProject {
     }
 
     /// Saves a project returned by [`OpenProject::prepare`] for `changes`,
-    /// together with its history entry, in one transaction and makes it the
-    /// open project.
+    /// together with its history entry and the content to retain, in one
+    /// transaction and makes it the open project.
     fn commit(
         &mut self,
         next: Project,
         changes: &ChangeSet,
         applied: &Applied,
+        retain: Option<Retain<'_>>,
     ) -> Result<(), StoreError> {
+        if let Some(retain) = &retain {
+            retain.check()?;
+        }
         let updated_at = provenance_time(&next, applied.provenance);
         let previous = next.previous_versions(&self.project);
         let transaction = self
@@ -549,6 +561,9 @@ impl OpenProject {
             &previous,
             &next,
         )?;
+        if let Some(retain) = &retain {
+            retain.save(&transaction)?;
+        }
         transaction.commit()?;
         self.project = next;
         self.revision += 1;
