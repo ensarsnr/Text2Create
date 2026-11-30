@@ -147,9 +147,21 @@ mod tests {
     fn the_table_refuses_inconsistent_rows() {
         let connection = database();
         let (digest, _) = digest_bytes(b"content");
+        let hex = &digest.as_str()["sha256:".len()..];
+        let uppercase = format!("sha256:{}", hex.to_uppercase());
+        let not_hex = format!("sha256:{}g", &hex[1..]);
+        let other_prefix = format!("sha512:{hex}");
+        for wrong in [&not_hex, &uppercase, &other_prefix] {
+            assert_eq!(wrong.len(), 71);
+            assert_ne!(wrong, digest.as_str());
+        }
         for (digest, size, bytes) in [
             (digest.as_str(), 6, &b"content"[..]),
             ("md5:abc", 7, &b"content"[..]),
+            // The right length, but not lowercase hexadecimal digits.
+            (not_hex.as_str(), 7, &b"content"[..]),
+            (uppercase.as_str(), 7, &b"content"[..]),
+            (other_prefix.as_str(), 7, &b"content"[..]),
             (digest.as_str(), -1, &b""[..]),
         ] {
             assert!(
@@ -171,6 +183,15 @@ mod tests {
                 .is_err()
         );
         assert_eq!(count(&connection), 0);
+
+        // A valid row is accepted.
+        connection
+            .execute(
+                "INSERT INTO content (digest, size_bytes, bytes) VALUES (?1, 7, ?2)",
+                params![digest.as_str(), &b"content"[..]],
+            )
+            .unwrap();
+        assert_eq!(count(&connection), 1);
     }
 
     #[test]

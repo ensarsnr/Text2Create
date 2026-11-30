@@ -47,7 +47,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // that each content is stored once. Written in the same transaction as
     // the save that records it. At most 64 MiB (`MAX_RETAINED_CONTENT`).
     "CREATE TABLE content (
-        digest TEXT PRIMARY KEY CHECK (length(digest) = 71 AND digest GLOB 'sha256:*'),
+        digest TEXT PRIMARY KEY CHECK (
+            length(digest) = 71
+            AND substr(digest, 1, 7) = 'sha256:'
+            AND substr(digest, 8) NOT GLOB '*[^0-9a-f]*'
+        ),
         size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 0 AND 67108864),
         bytes BLOB NOT NULL CHECK (length(bytes) = size_bytes)
     ) STRICT;",
