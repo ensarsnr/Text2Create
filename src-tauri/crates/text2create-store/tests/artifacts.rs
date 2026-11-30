@@ -13,8 +13,8 @@ use text2create_ir::model::{Activity, Actor};
 use text2create_ir::scalar::{Digest, Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_store::{
-    ArtifactError, ArtifactStatus, ArtifactWrite, DATABASE_FILE, FILES_DIRECTORY, OpenProject,
-    ProjectStore, STAGING_DIRECTORY, StoreError, WriteMode,
+    ArtifactError, ArtifactStatus, ArtifactWrite, DATABASE_FILE, FILES_DIRECTORY,
+    MAX_RETAINED_CONTENT, OpenProject, ProjectStore, STAGING_DIRECTORY, StoreError, WriteMode,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -200,6 +200,25 @@ impl Env {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap()
+    }
+
+    /// The number of retained contents, read with a separate connection.
+    fn retained_count(&mut self) -> i64 {
+        self.raw()
+            .query_row("SELECT count(*) FROM content", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn history_len(&mut self) -> usize {
+        self.project().history().unwrap().len()
+    }
+
+    fn retained(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.project().retained_content(&digest(bytes)).unwrap()
+    }
+
+    fn raw(&mut self) -> Connection {
+        Connection::open(self.directory().join(DATABASE_FILE)).unwrap()
     }
 
     /// The names in `.staging/`.
@@ -522,6 +541,7 @@ fn a_failed_write_leaves_no_partial_file_and_no_record() {
     assert!(env.staged().is_empty(), "{:?}", env.staged());
     assert_eq!(env.stored(), before);
     assert_eq!(env.recorded(artifact), None);
+    assert_eq!(env.retained_count(), 0);
 
     // After the cause is removed, the write succeeds.
     env.create(artifact, &[7; 100_000]).unwrap();
@@ -689,4 +709,176 @@ fn unknown_artifacts_are_reported() {
         |e| matches!(e, ArtifactError::UnknownArtifact(id) if *id == unknown),
     );
     assert!(!env.files().exists());
+}
+
+// --------------------------------------------------------- retained content
+
+#[test]
+fn each_written_content_is_retained_once() {
+    let mut env = Env::new();
+    let first = env.add("a.txt", "generated");
+    let second = env.add("b.txt", "generated");
+    env.create(first, b"same").unwrap();
+    env.create(second, b"same").unwrap();
+    assert_eq!(env.retained_count(), 1);
+    assert_eq!(env.retained(b"same").as_deref(), Some(&b"same"[..]));
+
+    // Different content is stored separately, and a replaced content stays
+    // retained for a later rollback.
+    let expected = env.recorded(first).unwrap();
+    env.write(
+        &generator(),
+        first,
+        b"other",
+        WriteMode::Replace { expected },
+    )
+    .unwrap();
+    assert_eq!(env.retained_count(), 2);
+    assert_eq!(env.retained(b"same").as_deref(), Some(&b"same"[..]));
+    assert_eq!(env.retained(b"other").as_deref(), Some(&b"other"[..]));
+
+    // Writing content a file already has records and retains it once.
+    let third = env.add("c.txt", "generated");
+    fs::write(env.files().join("c.txt"), b"other").unwrap();
+    env.create(third, b"other").unwrap();
+    assert_eq!(env.retained_count(), 2);
+
+    // Retained content survives reopening.
+    env.reopen();
+    assert_eq!(env.retained(b"other").as_deref(), Some(&b"other"[..]));
+}
+
+#[test]
+fn content_is_retained_up_to_64_mib() {
+    assert_eq!(MAX_RETAINED_CONTENT, 64 * 1024 * 1024);
+    let mut env = Env::new();
+    let at_limit = env.add("limit.bin", "generated");
+    let over_limit = env.add("large.bin", "generated");
+    let limit = vec![1_u8; MAX_RETAINED_CONTENT as usize];
+    env.create(at_limit, &limit).unwrap();
+    assert_eq!(env.retained(&limit).map(|b| b.len()), Some(limit.len()));
+
+    // Larger content is written and recorded as usual, but not retained.
+    let large = vec![2_u8; MAX_RETAINED_CONTENT as usize + 1];
+    let entries = env.history_len();
+    env.create(over_limit, &large).unwrap();
+    assert_eq!(env.recorded(over_limit), Some(digest(&large)));
+    assert_eq!(env.history_len(), entries + 1);
+    assert_eq!(env.retained(&large), None);
+    assert_eq!(env.retained_count(), 1);
+}
+
+#[test]
+fn content_that_was_not_retained_is_not_returned() {
+    let mut env = Env::new();
+    // Recorded through the write path without its bytes, as for content
+    // recorded before content was retained.
+    let artifact = env.add("old.txt", "generated");
+    let json = format!(
+        r#"{{"inputs": [], "operations": [{{"op": "record_artifact_content",
+        "artifact": {{"id": "{artifact}"}}, "digest": "{}", "size_bytes": 3}}]}}"#,
+        sha256(b"old")
+    );
+    let changes = ChangeSet::from_json(json.as_bytes()).unwrap();
+    let (clock, ids) = (&mut env.clock, &mut env.ids);
+    env.project
+        .as_mut()
+        .unwrap()
+        .apply(&Source::user_edit(), &changes, clock, ids)
+        .unwrap();
+    assert_eq!(env.recorded(artifact), Some(digest(b"old")));
+    assert_eq!(env.retained(b"old"), None);
+    assert_eq!(env.retained_count(), 0);
+}
+
+#[test]
+fn damaged_retained_content_is_reported_and_repaired_by_writing_it_again() {
+    let mut env = Env::new();
+    let artifact = env.add("a.txt", "generated");
+    env.create(artifact, b"content").unwrap();
+    let key = sha256(b"content");
+    let damage = |env: &mut Env, sql: &str| {
+        let raw = env.raw();
+        // Damage that bypasses the table's checks, as a damaged file would.
+        raw.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .unwrap();
+        raw.execute(sql, [&key]).unwrap();
+    };
+    let assert_corrupt =
+        |env: &mut Env, what: &str| match env.project().retained_content(&digest(b"content")) {
+            Err(StoreError::Corrupt(message)) => {
+                assert!(
+                    message.contains(&key) && message.contains(what),
+                    "{message}"
+                )
+            }
+            other => panic!("damaged content was returned: {other:?}"),
+        };
+
+    // Same size, other bytes.
+    damage(
+        &mut env,
+        "UPDATE content SET bytes = CAST('CONTENT' AS BLOB) WHERE digest = ?1",
+    );
+    assert_corrupt(&mut env, "digest");
+    // Truncated, with the recorded size.
+    damage(
+        &mut env,
+        "UPDATE content SET bytes = CAST('cont' AS BLOB) WHERE digest = ?1",
+    );
+    assert_corrupt(&mut env, "size");
+    // Truncated, with a matching size.
+    damage(
+        &mut env,
+        "UPDATE content SET bytes = CAST('cont' AS BLOB), size_bytes = 4 WHERE digest = ?1",
+    );
+    assert_corrupt(&mut env, "digest");
+
+    // Writing the same content again replaces the damaged copy.
+    let other = env.add("b.txt", "generated");
+    env.create(other, b"content").unwrap();
+    assert_eq!(env.retained(b"content").as_deref(), Some(&b"content"[..]));
+    assert_eq!(env.retained_count(), 1);
+}
+
+#[test]
+fn a_failing_content_save_leaves_no_partial_record() {
+    let mut env = Env::new();
+    let created = env.add("new.txt", "generated");
+    let replaced = env.add("old.txt", "generated");
+    env.create(replaced, b"version 1").unwrap();
+    let before = (env.stored(), env.history_len(), env.retained_count());
+    env.raw()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON content BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+
+    // The content is saved last in the transaction: the document update and
+    // the history entry are rolled back with it, and the files are restored.
+    let error = env.create(created, b"new").unwrap_err();
+    assert!(error.to_string().contains("injected failure"), "{error}");
+    assert!(!env.files().join("new.txt").exists());
+    let expected = env.recorded(replaced).unwrap();
+    assert!(
+        env.write(
+            &generator(),
+            replaced,
+            b"version 2",
+            WriteMode::Replace { expected }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(env.files().join("old.txt")).unwrap(), b"version 1");
+    assert_eq!(
+        (env.stored(), env.history_len(), env.retained_count()),
+        before
+    );
+    assert_eq!(env.recorded(created), None);
+    assert!(env.staged().is_empty(), "{:?}", env.staged());
+
+    // After the fault is removed, the content is saved with its record.
+    env.raw().execute_batch("DROP TRIGGER fail;").unwrap();
+    env.create(created, b"new").unwrap();
+    assert_eq!(env.retained(b"new").as_deref(), Some(&b"new"[..]));
 }
