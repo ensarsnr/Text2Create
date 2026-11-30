@@ -782,11 +782,6 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
     }
 }
 
-pub(crate) fn bump(provenance: &mut RecordProvenance, by: ProvenanceId) {
-    provenance.rev = provenance.rev.saturating_add(1);
-    provenance.modified = by;
-}
-
 /// The revision increment of the write path: a record at the highest
 /// possible revision cannot change.
 fn checked_bump(
