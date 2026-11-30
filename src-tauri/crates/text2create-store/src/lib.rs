@@ -163,7 +163,8 @@ pub struct HistoryEntry {
     /// for the creation of the project.
     pub changes: Option<ChangeSet>,
     /// The previous versions of what the change modified, as a JSON object
-    /// (see [`Project::previous_versions`]); `{}` for the creation.
+    /// (see [`Project::previous_versions`]); `{}` for the creation. Reading
+    /// fails with [`StoreError::Corrupt`] if it is not a JSON object.
     pub previous: String,
     /// The SHA-256 digest of the resulting state ([`Project::to_state_json`]).
     pub state_digest: Digest,
@@ -452,7 +453,10 @@ impl OpenProject {
     /// before the history existed have no entries.
     pub fn history(&self) -> Result<Vec<HistoryEntry>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT revision, provenance, changes, previous, state_digest
+            // `previous` must be a JSON object (RFC 8259), checked with the
+            // JSON functions built into SQLite.
+            "SELECT revision, provenance, changes, previous, state_digest,
+                    CASE WHEN json_valid(previous) THEN json_type(previous) = 'object' END
              FROM history ORDER BY revision",
         )?;
         let rows = statement.query_map([], |r| {
@@ -462,14 +466,18 @@ impl OpenProject {
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<bool>>(5)?,
             ))
         })?;
         let mut entries = Vec::new();
         for row in rows {
-            let (revision, provenance, changes, previous, state_digest) = row?;
+            let (revision, provenance, changes, previous, state_digest, object) = row?;
             let corrupt = |what: &str| {
                 StoreError::Corrupt(format!("history entry {revision} has an invalid {what}"))
             };
+            if object != Some(true) {
+                return Err(corrupt("record of previous versions"));
+            }
             entries.push(HistoryEntry {
                 revision,
                 provenance: provenance

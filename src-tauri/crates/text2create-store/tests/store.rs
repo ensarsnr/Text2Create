@@ -812,3 +812,54 @@ fn a_damaged_history_entry_is_reported() {
         .unwrap();
     assert!(matches!(project.history(), Err(StoreError::Corrupt(_))));
 }
+
+#[test]
+fn previous_versions_must_be_a_json_object() {
+    let mut env = Env::new();
+    let mut project = env.create("Checked");
+    env.apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap();
+    let path = database(&env.store(), project.id());
+    let set_previous = |value: &str| {
+        raw(&path)
+            .execute(
+                "UPDATE history SET previous = ?1 WHERE revision = 2",
+                [value],
+            )
+            .unwrap();
+    };
+
+    // Objects are accepted and returned as stored, also when written by hand.
+    let entries = history(&project);
+    assert_eq!(previous(&entries[0]), json!({}));
+    assert!(previous(&entries[1]).is_object());
+    for valid in ["{}", " {\"requirements\": {\"x\": null}} "] {
+        set_previous(valid);
+        assert_eq!(history(&project)[1].previous, valid);
+    }
+
+    // Invalid JSON, JSON5, trailing text, and other JSON values are rejected,
+    // naming the revision of the entry.
+    for invalid in [
+        "",
+        "{",
+        "{a: 1}",
+        "{\"a\": 1} x",
+        "[]",
+        "null",
+        "\"text\"",
+        "1",
+        "true",
+    ] {
+        set_previous(invalid);
+        match project.history() {
+            Err(StoreError::Corrupt(message)) => {
+                assert!(
+                    message.contains("history entry 2"),
+                    "{invalid:?}: {message}"
+                );
+            }
+            other => panic!("{invalid:?} was accepted: {other:?}"),
+        }
+    }
+}
