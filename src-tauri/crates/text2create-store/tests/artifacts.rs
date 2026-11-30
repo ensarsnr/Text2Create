@@ -6,7 +6,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use text2create_ir::change::ChangeSet;
+use text2create_ir::change::{ChangeSet, Operation, Ref};
 use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::{ArtifactId, ProjectId};
 use text2create_ir::model::{Activity, Actor};
@@ -574,6 +574,46 @@ fn a_failed_save_restores_the_file() {
     env.reopen();
     assert!(matches!(env.status(created), ArtifactStatus::NotProduced));
     assert!(matches!(env.status(replaced), ArtifactStatus::Unchanged));
+}
+
+#[test]
+fn a_written_artifact_adds_one_history_entry() {
+    let mut env = Env::new();
+    let artifact = env.add("notes.txt", "generated");
+    let before = env.project().history().unwrap();
+    let record = env
+        .project()
+        .project()
+        .document()
+        .artifacts
+        .iter()
+        .find(|a| a.id == artifact)
+        .cloned()
+        .unwrap();
+    env.create(artifact, b"content").unwrap();
+
+    let entries = env.project().history().unwrap();
+    assert_eq!(entries.len(), before.len() + 1);
+    let entry = entries.last().unwrap();
+    let changes = entry.changes.as_ref().unwrap();
+    assert!(
+        matches!(
+            &changes.operations[..],
+            [Operation::RecordArtifactContent { artifact: Ref::Id(a), digest: d, size_bytes: 7 }]
+                if *a == artifact && *d == digest(b"content")
+        ),
+        "{changes:?}"
+    );
+    // The previous version of the artifact record has no content.
+    let previous: serde_json::Value = serde_json::from_str(&entry.previous).unwrap();
+    assert_eq!(
+        previous["artifacts"][artifact.to_string()],
+        serde_json::to_value(&record).unwrap()
+    );
+    assert_eq!(
+        previous["artifacts"][artifact.to_string()]["content"],
+        serde_json::Value::Null
+    );
 }
 
 #[test]

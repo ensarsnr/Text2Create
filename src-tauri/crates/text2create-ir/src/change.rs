@@ -118,6 +118,12 @@ impl ChangeSet {
         crate::path::from_slice(bytes)
             .map_err(|(path, error)| ChangeSetParseError::Schema { path, error })
     }
+
+    /// The change set as JSON that [`ChangeSet::from_json`] reads back, for
+    /// example to keep it in a history entry (ADR-0018).
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("change sets always serialize to JSON")
+    }
 }
 
 /// A typed operation. There is no generic patch operation: each variant

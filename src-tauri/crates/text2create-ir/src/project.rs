@@ -151,6 +151,15 @@ impl Project {
         json
     }
 
+    /// The state of the project (ADR-0018): the canonical serialization with
+    /// an empty provenance list. History entries record the SHA-256 digest of
+    /// these bytes, and [`Project::restore`] takes a state in this form.
+    pub fn to_state_json(&self) -> String {
+        let mut document = self.document.clone();
+        document.provenance.clear();
+        Project { document }.to_canonical_json()
+    }
+
     /// Whether `validation` is stale: any subject digest differs from the
     /// artifact's current content digest. Staleness is computed, never stored.
     pub fn is_stale(&self, validation: &ValidationResult) -> bool {
