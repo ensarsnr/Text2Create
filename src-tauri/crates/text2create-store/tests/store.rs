@@ -13,9 +13,10 @@ use text2create_ir::ids::ProjectId;
 use text2create_ir::model::RequirementStatus;
 use text2create_ir::scalar::{Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
+use text2create_ir::{PreviousRevisions, WriteEnv};
 use text2create_store::{
-    APPLICATION_ID, DATABASE_FILE, HistoryEntry, OpenProject, ProjectStore, SCHEMA_VERSION,
-    StoreError,
+    APPLICATION_ID, DATABASE_FILE, HistoryEntry, OpenProject, ProjectStore, RebuildError,
+    SCHEMA_VERSION, StoreError,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -862,4 +863,377 @@ fn previous_versions_must_be_a_json_object() {
             other => panic!("{invalid:?} was accepted: {other:?}"),
         }
     }
+}
+
+// ------------------------------------------------------- rebuilding states
+
+/// Everything stored in the project database, read with a separate connection.
+fn database_contents(path: &Path) -> Vec<String> {
+    let connection = raw(path);
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT revision || ' ' || document FROM project_ir",
+        "SELECT revision || ' ' || provenance || ' ' || ifnull(changes, '') || ' ' || previous || ' ' || state_digest FROM history ORDER BY revision",
+        "SELECT digest FROM content ORDER BY digest",
+    ] {
+        let mut statement = connection.prepare(sql).unwrap();
+        let found: Vec<String> = statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.extend(found);
+    }
+    rows
+}
+
+/// Expects rebuilding `revision` to fail, without changing the open project
+/// or the database.
+#[track_caller]
+fn not_rebuilt(project: &OpenProject, path: &Path, revision: i64) -> StoreError {
+    let before = (
+        project.project().to_canonical_json(),
+        database_contents(path),
+    );
+    let error = project
+        .rebuild_state(revision)
+        .expect_err("expected the rebuild to fail");
+    assert_eq!(
+        (
+            project.project().to_canonical_json(),
+            database_contents(path)
+        ),
+        before,
+        "a failed rebuild changed something"
+    );
+    error
+}
+
+/// A project with five history entries, and its state after each of them.
+struct Rebuildable {
+    env: Env,
+    project: OpenProject,
+    path: PathBuf,
+    /// `states[r - 1]` is the state after revision `r`.
+    states: Vec<String>,
+}
+
+fn rebuildable() -> Rebuildable {
+    let mut env = Env::new();
+    let mut project = env.create("Rebuilt");
+    let path = database(&env.store(), project.id());
+    let mut states = vec![project.project().to_state_json()];
+    // 2: the project information; 3: a new requirement; 4: an edit of it;
+    // 5: several record types in one change.
+    env.apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap();
+    states.push(project.project().to_state_json());
+    env.apply(&mut project, &Source::user_edit(), ADD_REQUIREMENT)
+        .unwrap();
+    states.push(project.project().to_state_json());
+    let requirement = project.project().document().requirements[0].id;
+    env.apply(
+        &mut project,
+        &Source::user_edit(),
+        &format!(
+            r#"{{"inputs": [], "operations": [{{"op": "edit_requirement",
+            "requirement": {{"id": "{requirement}"}}, "kind": "functional", "priority": "should",
+            "title": "Measure temperature", "statement": "Read the temperature every second.",
+            "origin": {{"type": "user", "quote": "Faster."}}, "acceptance": []}}]}}"#
+        ),
+    )
+    .unwrap();
+    states.push(project.project().to_state_json());
+    env.apply(
+        &mut project,
+        &Source::user_edit(),
+        &format!(
+            r#"{{"inputs": [], "operations": [
+            {{"op": "set_project_info", "name": "Final", "description": null}},
+            {{"op": "add_requirement", "temp": "n", "kind": "functional", "priority": "must",
+              "title": "Log readings", "statement": "Log every reading.",
+              "origin": {{"type": "user", "quote": "Log it."}}, "acceptance": []}},
+            {{"op": "add_link", "kind": "core.refines", "from": {{"temp": "n"}},
+              "to": {{"id": "{requirement}"}}}},
+            {{"op": "add_artifact", "kind": "core.document", "path": "docs/log.md",
+              "ownership": "generated"}}]}}"#
+        ),
+    )
+    .unwrap();
+    states.push(project.project().to_state_json());
+    Rebuildable {
+        env,
+        project,
+        path,
+        states,
+    }
+}
+
+#[test]
+fn every_earlier_state_is_rebuilt_and_verified() {
+    let r = rebuildable();
+    let entries = history(&r.project);
+    assert_eq!(entries.len(), 5);
+    // The last change touched the project information, requirements,
+    // links, and artifacts.
+    let last = previous(&entries[4]);
+    for part in ["project", "requirements", "links", "artifacts"] {
+        assert!(last.get(part).is_some(), "{part}");
+    }
+    for (revision, expected) in (1..).zip(&r.states) {
+        let rebuilt = r.project.rebuild_state(revision).unwrap();
+        assert_eq!(rebuilt.revision, revision);
+        assert_eq!(
+            rebuilt.provenance,
+            entries[revision as usize - 1].provenance
+        );
+        assert_eq!(&rebuilt.state, expected, "revision {revision}");
+        assert_eq!(rebuilt.state_digest.as_str(), sha256(expected.as_bytes()));
+    }
+    // The first state, after several changes: the project as created.
+    let first: Value = serde_json::from_str(&r.project.rebuild_state(1).unwrap().state).unwrap();
+    assert_eq!(first["project"]["name"], "Rebuilt");
+    assert_eq!(first["requirements"], json!([]));
+    assert_eq!(first["provenance"], json!([]));
+}
+
+#[test]
+fn a_record_removed_later_is_rebuilt() {
+    let mut r = rebuildable();
+    let entries = history(&r.project);
+    // A save that removes records, as a rollback will: back to the state
+    // after revision 2, saved with its own history entry.
+    let before = r.project.project().clone();
+    let mut restored = before.clone();
+    let registry = DomainRegistry::new();
+    let mut env = WriteEnv {
+        registry: &registry,
+        clock: &mut r.env.clock,
+        ids: &mut r.env.ids,
+    };
+    let provenance = restored
+        .restore(
+            &Source::user_restore(entries[1].provenance),
+            r.states[1].as_bytes(),
+            &PreviousRevisions::new(),
+            &mut env,
+        )
+        .unwrap();
+    assert!(restored.document().requirements.is_empty());
+    let id = r.project.id();
+    r.project.close().unwrap();
+    let connection = raw(&r.path);
+    connection
+        .execute(
+            "UPDATE project_ir SET document = ?1, name = 'Renamed', revision = 6",
+            [restored.to_canonical_json()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO history (revision, provenance, changes, previous, state_digest)
+             VALUES (6, ?1, NULL, ?2, ?3)",
+            [
+                provenance.to_string(),
+                restored.previous_versions(&before),
+                sha256(restored.to_state_json().as_bytes()),
+            ],
+        )
+        .unwrap();
+    let project = r.env.store().open(id).unwrap();
+
+    // The removed requirements, link, and artifact return in the states
+    // before the removal.
+    for (revision, expected) in (1..).zip(&r.states) {
+        assert_eq!(&project.rebuild_state(revision).unwrap().state, expected);
+    }
+    assert_eq!(
+        project.rebuild_state(6).unwrap().state,
+        project.project().to_state_json()
+    );
+}
+
+#[test]
+fn every_intermediate_and_target_digest_is_checked() {
+    let r = rebuildable();
+    let tamper = |revision: i64| {
+        raw(&r.path)
+            .execute(
+                "UPDATE history SET state_digest = ?1 WHERE revision = ?2",
+                rusqlite::params![sha256(b"another state"), revision],
+            )
+            .unwrap();
+    };
+    // An intermediate entry: every rebuild that passes it fails there.
+    tamper(3);
+    for target in [1, 2, 3] {
+        let error = not_rebuilt(&r.project, &r.path, target);
+        assert!(
+            matches!(error, StoreError::Rebuild(RebuildError::DigestMismatch(3))),
+            "{error}"
+        );
+    }
+    r.project.rebuild_state(4).unwrap();
+    // The target entry.
+    tamper(1);
+    let error = not_rebuilt(&r.project, &r.path, 1);
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::DigestMismatch(3))),
+        "the newest mismatch is found first: {error}"
+    );
+    raw(&r.path)
+        .execute(
+            "UPDATE history SET state_digest = ?1 WHERE revision = 3",
+            [sha256(r.states[2].as_bytes())],
+        )
+        .unwrap();
+    let error = not_rebuilt(&r.project, &r.path, 1);
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::DigestMismatch(1))),
+        "{error}"
+    );
+    r.project.rebuild_state(2).unwrap();
+}
+
+#[test]
+fn the_current_state_must_match_the_last_entry() {
+    let r = rebuildable();
+    raw(&r.path)
+        .execute(
+            "UPDATE history SET state_digest = ?1 WHERE revision = 5",
+            [sha256(b"another state")],
+        )
+        .unwrap();
+    for target in [1, 5] {
+        let error = not_rebuilt(&r.project, &r.path, target);
+        assert!(
+            matches!(error, StoreError::Rebuild(RebuildError::CurrentMismatch(5))),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn missing_or_unknown_entries_are_reported() {
+    let r = rebuildable();
+    let error = not_rebuilt(&r.project, &r.path, 9);
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::UnknownRevision(9))),
+        "{error}"
+    );
+    raw(&r.path)
+        .execute("DELETE FROM history WHERE revision = 3", [])
+        .unwrap();
+    for target in [1, 2] {
+        let error = not_rebuilt(&r.project, &r.path, target);
+        assert!(
+            matches!(error, StoreError::Rebuild(RebuildError::MissingEntry(3))),
+            "{error}"
+        );
+    }
+    let error = not_rebuilt(&r.project, &r.path, 3);
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::UnknownRevision(3))),
+        "{error}"
+    );
+    // Entries after the gap are complete.
+    assert_eq!(r.project.rebuild_state(4).unwrap().state, r.states[3]);
+    // The entry of the current state is missing.
+    raw(&r.path)
+        .execute("DELETE FROM history WHERE revision = 5", [])
+        .unwrap();
+    let error = not_rebuilt(&r.project, &r.path, 4);
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::MissingEntry(5))),
+        "{error}"
+    );
+}
+
+#[test]
+fn damaged_previous_versions_are_reported() {
+    let r = rebuildable();
+    let set_previous = |value: &str| {
+        raw(&r.path)
+            .execute(
+                "UPDATE history SET previous = ?1 WHERE revision = 4",
+                [value],
+            )
+            .unwrap();
+    };
+    set_previous("[]");
+    let error = not_rebuilt(&r.project, &r.path, 3);
+    assert!(matches!(error, StoreError::Corrupt(_)), "{error}");
+    for damaged in [
+        r#"{"provenance": []}"#,
+        r#"{"requirements": []}"#,
+        r#"{"requirements": {"req_01930000-0000-7000-8000-0000000000ff": null}}"#,
+        r#"{"requirements": {"x": {"id": "y"}}}"#,
+        r#"{"project": {"name": "No identifier"}}"#,
+    ] {
+        set_previous(damaged);
+        let error = not_rebuilt(&r.project, &r.path, 3);
+        assert!(
+            matches!(
+                error,
+                StoreError::Rebuild(RebuildError::InvalidEntry { revision: 4, .. })
+            ),
+            "{damaged}: {error}"
+        );
+        // Later entries are not needed to rebuild revision 4.
+        r.project.rebuild_state(4).unwrap();
+    }
+}
+
+#[test]
+fn a_rebuilt_state_must_pass_the_loading_checks() {
+    let r = rebuildable();
+    let entries = history(&r.project);
+    // Entry 5 is damaged so that undoing it gives a link to a requirement
+    // that does not exist, and entry 4 records the digest of that state.
+    let mut damaged = previous(&entries[4]);
+    let links = damaged["links"].as_object_mut().unwrap();
+    let id = links.keys().next().unwrap().clone();
+    let mut link = part(r.project.project(), "/links/0");
+    link["to"] = json!("req_01930000-0000-7000-8000-0000000000ff");
+    links.insert(id, link);
+    let invalid = Project::state_before(
+        r.project.project().to_state_json().as_bytes(),
+        damaged.to_string().as_bytes(),
+        &DomainRegistry::new(),
+    )
+    .unwrap();
+    let connection = raw(&r.path);
+    connection
+        .execute(
+            "UPDATE history SET previous = ?1 WHERE revision = 5",
+            [damaged.to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE history SET state_digest = ?1 WHERE revision = 4",
+            [sha256(invalid.as_bytes())],
+        )
+        .unwrap();
+    let error = not_rebuilt(&r.project, &r.path, 4);
+    assert!(
+        matches!(
+            error,
+            StoreError::Rebuild(RebuildError::Invalid { revision: 4, .. })
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_project_saved_by_another_connection_is_not_rebuilt() {
+    let mut r = rebuildable();
+    let mut other = r.env.store().open(r.project.id()).unwrap();
+    r.env
+        .apply(&mut other, &Source::user_edit(), RENAME)
+        .unwrap();
+    let error = not_rebuilt(&r.project, &r.path, 1);
+    assert!(matches!(error, StoreError::Conflict), "{error}");
+    // The connection that saved can rebuild.
+    assert_eq!(other.rebuild_state(1).unwrap().state, r.states[0]);
 }

@@ -17,7 +17,8 @@ use text2create_ir::scalar::Timestamp;
 use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_ir::{LoadError, MigrateError};
 use text2create_store::{
-    BACKUPS_DIRECTORY, DATABASE_FILE, MigrationPlan, MigrationReport, ProjectStore, StoreError,
+    BACKUPS_DIRECTORY, DATABASE_FILE, MigrationPlan, MigrationReport, ProjectStore, RebuildError,
+    StoreError,
 };
 
 /// Plans a migration and runs it as if the user approved the plan.
@@ -446,4 +447,53 @@ fn an_outdated_or_altered_plan_is_refused_without_changes() {
     store
         .migrate_approved(id, &mut env.clock, &mut env.ids)
         .unwrap();
+}
+
+#[test]
+fn states_before_a_migration_cannot_be_rebuilt() {
+    let mut env = Env::new();
+    // Revisions 1 and 2 have history entries; the migration saves revision 3
+    // without one.
+    let id = env.v1_project();
+    let store = env.store(Sensor::V2);
+    store
+        .migrate_approved(id, &mut env.clock, &mut env.ids)
+        .unwrap();
+    let mut project = store.open(id).unwrap();
+    let mut states = Vec::new();
+    for name in ["After", "Later"] {
+        let changes = ChangeSet::from_json(
+            format!(
+                r#"{{"inputs": [], "operations": [{{"op": "set_project_info", "name": "{name}", "description": null}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        project
+            .apply(&Source::user_edit(), &changes, &mut env.clock, &mut env.ids)
+            .unwrap();
+        states.push(project.project().to_state_json());
+    }
+    let revisions: Vec<i64> = project
+        .history()
+        .unwrap()
+        .iter()
+        .map(|e| e.revision)
+        .collect();
+    assert_eq!(revisions, [1, 2, 4, 5]);
+
+    // After the migration, the history is complete.
+    assert_eq!(project.rebuild_state(4).unwrap().state, states[0]);
+    assert_eq!(project.rebuild_state(5).unwrap().state, states[1]);
+    // Before it, the gap is reported instead of skipped.
+    let before = stored(&env.database(id));
+    for target in [1, 2] {
+        let error = project.rebuild_state(target).unwrap_err();
+        assert!(
+            matches!(error, StoreError::Rebuild(RebuildError::MissingEntry(3))),
+            "{error}"
+        );
+        assert!(error.to_string().contains("migration"), "{error}");
+    }
+    assert_eq!(stored(&env.database(id)), before);
 }

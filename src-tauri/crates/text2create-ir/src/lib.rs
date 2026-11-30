@@ -47,6 +47,7 @@ pub mod source;
 pub mod strict;
 mod write;
 
+pub use history::StateError;
 pub use invariants::{InvariantError, Rule};
 pub use migrate::{
     DOMAIN_MIGRATION_PREFIX, FORMAT_MIGRATION_COMPONENT, MigrateError, Migrated, MigrationStep,

@@ -8,7 +8,7 @@ use common::{EXAMPLE, Harness, changes, digest, id, model, read, user};
 use serde_json::{Value, json};
 use text2create_ir::change::ChangeSet;
 use text2create_ir::source::Source;
-use text2create_ir::{PreviousRevisions, Project, WriteEnv};
+use text2create_ir::{LoadError, PreviousRevisions, Project, Rule, StateError, WriteEnv};
 
 const COLLECTIONS: &[&str] = &[
     "requirements",
@@ -190,4 +190,124 @@ fn a_change_set_is_read_back_from_its_json() {
          "origin": {"type": "inferred", "rationale": "R."}, "acceptance": []}
     ]));
     assert_eq!(ChangeSet::from_json(set.to_json().as_bytes()).unwrap(), set);
+}
+
+/// Undoes the change from `before` to `after` with `Project::state_before`.
+fn state_before(h: &Harness, before: &Project, after: &Project) -> String {
+    let state = Project::state_before(
+        after.to_state_json().as_bytes(),
+        after.previous_versions(before).as_bytes(),
+        &h.registry,
+    )
+    .unwrap();
+    assert_eq!(state, before.to_state_json(), "not the exact earlier state");
+    state
+}
+
+#[test]
+fn the_state_before_a_change_is_rebuilt_exactly() {
+    let mut h = Harness::example();
+    let fixture = h.project.clone();
+    let steps = [
+        (
+            user(),
+            json!([{"op": "set_project_info", "name": "Renamed", "description": null}]),
+        ),
+        (
+            model(),
+            json!([
+                {"op": "add_requirement", "temp": "n", "kind": "functional", "priority": "must",
+                 "title": "New", "statement": "New.",
+                 "origin": {"type": "inferred", "rationale": "R."}, "acceptance": []},
+                {"op": "add_link", "kind": "core.refines", "from": {"temp": "n"},
+                 "to": {"id": id("req", 11)}},
+                {"op": "record_artifact_content", "artifact": {"id": id("art", 31)},
+                 "digest": digest('e'), "size_bytes": 9}
+            ]),
+        ),
+    ];
+    for (source, operations) in steps {
+        let before = h.project.clone();
+        h.ok(&source, operations);
+        let state = state_before(&h, &before, &h.project);
+        h.project
+            .check_state(state.as_bytes(), &h.registry)
+            .unwrap();
+    }
+
+    // A restore removed records: they return.
+    let before = h.project.clone();
+    let mut env = WriteEnv {
+        registry: &h.registry,
+        clock: &mut h.clock,
+        ids: &mut h.ids,
+    };
+    h.project
+        .restore(
+            &Source::user_restore(fixture.document().provenance[0].id),
+            fixture.to_state_json().as_bytes(),
+            &PreviousRevisions::new(),
+            &mut env,
+        )
+        .unwrap();
+    let state = state_before(&h, &before, &h.project);
+    h.project
+        .check_state(state.as_bytes(), &h.registry)
+        .unwrap();
+}
+
+#[test]
+fn previous_versions_that_do_not_fit_are_rejected() {
+    let h = Harness::example();
+    let state = h.project.to_state_json();
+    let undo = |previous: &str| {
+        Project::state_before(state.as_bytes(), previous.as_bytes(), &h.registry).unwrap_err()
+    };
+    for previous in [
+        "",
+        "[]",
+        "{\"a\": 1, \"a\": 2}",
+        r#"{"provenance": []}"#,
+        r#"{"unknown": 1}"#,
+        r#"{"requirements": []}"#,
+        r#"{"requirements": {"x": 1}}"#,
+        r#"{"requirements": {"x": {"id": "y"}}}"#,
+    ] {
+        assert!(
+            matches!(undo(previous), StateError::Previous(_)),
+            "{previous}"
+        );
+    }
+    // A record listed as created must be in the state.
+    let created = format!(r#"{{"requirements": {{"{}": null}}}}"#, id("req", 19));
+    assert!(matches!(undo(&created), StateError::Previous(_)));
+    // A previous value that is not valid in the document.
+    assert!(matches!(
+        undo(r#"{"project": {"name": "No identifier"}}"#),
+        StateError::State(LoadError::Schema { .. })
+    ));
+    // The state itself must be a state.
+    assert!(matches!(
+        Project::state_before(b"{}", b"{}", &h.registry),
+        Err(StateError::State(_))
+    ));
+}
+
+#[test]
+fn a_state_is_checked_with_the_provenance_records_of_the_project() {
+    let h = Harness::example();
+    let state = h.project.to_state_json();
+    h.project
+        .check_state(state.as_bytes(), &h.registry)
+        .unwrap();
+    let mut value: Value = serde_json::from_str(&state).unwrap();
+    value["links"][0]["to"] = json!(id("req", 19));
+    let error = h
+        .project
+        .check_state(value.to_string().as_bytes(), &h.registry)
+        .unwrap_err();
+    assert!(
+        matches!(&error, LoadError::Invariant(e) if e.rule == Rule::ReferenceResolves),
+        "{error}"
+    );
 }
