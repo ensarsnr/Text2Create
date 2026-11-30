@@ -34,6 +34,7 @@
 
 pub mod change;
 pub mod domain;
+mod history;
 pub mod ids;
 mod invariants;
 mod migrate;

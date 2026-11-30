@@ -1,10 +1,12 @@
 //! Integration tests against real SQLite files in temporary directories.
 
 use rusqlite::Connection;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use text2create_ir::Project;
 use text2create_ir::change::ChangeSet;
 use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::ProjectId;
@@ -12,7 +14,8 @@ use text2create_ir::model::RequirementStatus;
 use text2create_ir::scalar::{Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_store::{
-    APPLICATION_ID, DATABASE_FILE, OpenProject, ProjectStore, SCHEMA_VERSION, StoreError,
+    APPLICATION_ID, DATABASE_FILE, HistoryEntry, OpenProject, ProjectStore, SCHEMA_VERSION,
+    StoreError,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -537,4 +540,275 @@ fn new_databases_record_the_application_and_schema_version() {
         (application_id, version, mode.as_str()),
         (APPLICATION_ID, SCHEMA_VERSION, "wal")
     );
+}
+
+// ---------------------------------------------------------------- history
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(bytes);
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// The digest that a history entry records for the state of `project`.
+fn state_digest(project: &Project) -> String {
+    sha256(project.to_state_json().as_bytes())
+}
+
+fn history(project: &OpenProject) -> Vec<HistoryEntry> {
+    project.history().unwrap()
+}
+
+fn changes(json: &str) -> ChangeSet {
+    ChangeSet::from_json(json.as_bytes()).unwrap()
+}
+
+fn previous(entry: &HistoryEntry) -> Value {
+    serde_json::from_str(&entry.previous).unwrap()
+}
+
+/// A part of the document of `project` as JSON.
+fn part(project: &Project, pointer: &str) -> Value {
+    let document: Value = serde_json::from_str(&project.to_canonical_json()).unwrap();
+    document.pointer(pointer).unwrap().clone()
+}
+
+fn stored_revision(path: &Path) -> i64 {
+    raw(path)
+        .query_row("SELECT revision FROM project_ir", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn creating_a_project_records_the_first_history_entry() {
+    let mut env = Env::new();
+    let project = env.create("Recorded");
+    let created = project.project().document().provenance[0].id;
+    let state = state_digest(project.project());
+    assert_eq!(
+        history(&project),
+        [HistoryEntry {
+            revision: 1,
+            provenance: created,
+            changes: None,
+            previous: "{}".to_owned(),
+            state_digest: state.try_into().unwrap(),
+        }]
+    );
+    // The state is the document without its provenance list.
+    let state: Value = serde_json::from_str(&project.project().to_state_json()).unwrap();
+    let mut document: Value = serde_json::from_str(&project.project().to_canonical_json()).unwrap();
+    assert_ne!(document["provenance"], json!([]));
+    document["provenance"] = json!([]);
+    assert_eq!(state, document);
+}
+
+#[test]
+fn every_saved_change_adds_one_entry_in_order() {
+    let mut env = Env::new();
+    let mut project = env.create("Ordered");
+    let mut expected = vec![(None, state_digest(project.project()))];
+    for json in [
+        RENAME,
+        ADD_REQUIREMENT,
+        RENAME.replace("Renamed", "Again").as_str(),
+    ] {
+        let before = history(&project).len();
+        env.apply(&mut project, &Source::user_edit(), json).unwrap();
+        let entries = history(&project);
+        assert_eq!(entries.len(), before + 1);
+        let last = entries.last().unwrap();
+        // The provenance record of the change, which the document now ends with.
+        let document = project.project().document();
+        assert!(document.provenance.iter().any(|p| p.id == last.provenance));
+        assert_eq!(
+            last.revision,
+            stored_revision(&database(&env.store(), project.id()))
+        );
+        expected.push((Some(changes(json)), state_digest(project.project())));
+    }
+    let entries = history(&project);
+    assert_eq!(
+        entries.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.changes.clone(), e.state_digest.as_str().to_owned()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    // The operations keep their original order.
+    let operations = &entries[2].changes.as_ref().unwrap().operations;
+    assert_eq!(operations, &changes(ADD_REQUIREMENT).operations);
+    // Every provenance record of a change has exactly one entry.
+    let mut provenance: Vec<_> = entries.iter().map(|e| e.provenance).collect();
+    provenance.sort();
+    provenance.dedup();
+    assert_eq!(provenance.len(), 4);
+}
+
+#[test]
+fn entries_record_the_previous_versions_of_what_changed() {
+    let mut env = Env::new();
+    let mut project = env.create("Before");
+    let original = project.project().clone();
+    env.apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap();
+    let renamed = project.project().clone();
+    env.apply(&mut project, &Source::user_edit(), ADD_REQUIREMENT)
+        .unwrap();
+    let added = project.project().clone();
+    let requirement = added.document().requirements[0].id;
+    env.apply(
+        &mut project,
+        &Source::user_edit(),
+        &format!(
+            r#"{{"inputs": [], "operations": [{{"op": "edit_requirement",
+            "requirement": {{"id": "{requirement}"}}, "kind": "functional", "priority": "should",
+            "title": "Measure temperature", "statement": "Read the temperature every second.",
+            "origin": {{"type": "user", "quote": "Faster."}}, "acceptance": []}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let entries = history(&project);
+    // Renaming changed only the project information.
+    assert_eq!(
+        previous(&entries[1]),
+        json!({"project": part(&original, "/project")})
+    );
+    // Adding a requirement: it did not exist before.
+    assert_eq!(
+        previous(&entries[2]),
+        json!({"requirements": {requirement.to_string(): null}})
+    );
+    // Editing it: its version before the edit.
+    assert_eq!(
+        previous(&entries[3]),
+        json!({"requirements": {requirement.to_string(): part(&added, "/requirements/0")}})
+    );
+    assert_ne!(
+        part(&added, "/requirements/0"),
+        part(project.project(), "/requirements/0")
+    );
+    assert_eq!(part(&renamed, "/project"), part(&added, "/project"));
+}
+
+#[test]
+fn failed_and_conflicting_saves_add_no_entry() {
+    let mut env = Env::new();
+    let mut first = env.create("Contested");
+    let id = first.id();
+    let mut second = env.store().open(id).unwrap();
+
+    // Rejected by the write path: an empty change set.
+    let error = env
+        .apply(
+            &mut first,
+            &Source::user_edit(),
+            r#"{"inputs": [], "operations": []}"#,
+        )
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Write(_)), "{error}");
+    assert_eq!(history(&first).len(), 1);
+
+    // A conflicting save of a second connection.
+    env.apply(&mut first, &Source::user_edit(), RENAME).unwrap();
+    let error = env
+        .apply(&mut second, &Source::user_edit(), ADD_REQUIREMENT)
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Conflict));
+    let entries = history(&second);
+    assert_eq!(entries, history(&first));
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].changes, Some(changes(RENAME)));
+}
+
+#[test]
+fn a_failing_history_write_rolls_back_the_document() {
+    let mut env = Env::new();
+    let mut project = env.create("Atomic");
+    let id = project.id();
+    let path = database(&env.store(), id);
+    let before = (
+        project.project().to_canonical_json(),
+        stored_document(&path),
+        stored_revision(&path),
+        history(&project),
+    );
+    // Failure injection: the history entry cannot be written, after the
+    // document was updated in the same transaction.
+    raw(&path)
+        .execute_batch("CREATE TRIGGER fail BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
+        .unwrap();
+    let error = env
+        .apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap_err();
+    assert!(error.to_string().contains("injected failure"), "{error}");
+    assert_eq!(
+        (
+            project.project().to_canonical_json(),
+            stored_document(&path),
+            stored_revision(&path),
+            history(&project),
+        ),
+        before
+    );
+
+    // After the fault is removed, the next save gets the next revision.
+    raw(&path).execute_batch("DROP TRIGGER fail;").unwrap();
+    env.apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap();
+    let entries = history(&project);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].revision, 2);
+    assert_eq!(stored_revision(&path), 2);
+}
+
+#[test]
+fn a_failing_document_write_adds_no_entry() {
+    let mut env = Env::new();
+    let mut project = env.create("Atomic");
+    let path = database(&env.store(), project.id());
+    raw(&path)
+        .execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON project_ir BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
+        .unwrap();
+    env.apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap_err();
+    assert_eq!(history(&project).len(), 1);
+}
+
+#[test]
+fn the_history_is_kept_after_reopening() {
+    let mut env = Env::new();
+    let mut project = env.create("Kept");
+    let id = project.id();
+    env.apply(&mut project, &Source::user_edit(), RENAME)
+        .unwrap();
+    env.apply(&mut project, &Source::user_edit(), ADD_REQUIREMENT)
+        .unwrap();
+    let entries = history(&project);
+    project.close().unwrap();
+
+    let reopened = env.store().open(id).unwrap();
+    assert_eq!(history(&reopened), entries);
+    // The last entry describes the stored state.
+    assert_eq!(
+        entries.last().unwrap().state_digest.as_str(),
+        state_digest(reopened.project())
+    );
+}
+
+#[test]
+fn a_damaged_history_entry_is_reported() {
+    let mut env = Env::new();
+    let project = env.create("Damaged");
+    let path = database(&env.store(), project.id());
+    raw(&path)
+        .execute_batch("UPDATE history SET state_digest = 'sha256:nothex'")
+        .unwrap();
+    assert!(matches!(project.history(), Err(StoreError::Corrupt(_))));
 }

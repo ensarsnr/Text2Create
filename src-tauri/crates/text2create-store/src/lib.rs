@@ -18,8 +18,10 @@
 //! only after the user approved a [`MigrationPlan`] and [`ProjectStore::migrate`]
 //! has backed it up and migrated it with [`Project::migrate`]. Artifact files
 //! are written by [`OpenProject::write_artifact`], which records their content
-//! through the same write path. This crate adds no other way to change a
-//! project, and it has no Tauri dependency.
+//! through the same write path. Every save of a creation or a change set also
+//! adds an entry to the project history in the same transaction
+//! ([`OpenProject::history`], ADR-0018). This crate adds no other way to
+//! change a project, and it has no Tauri dependency.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +34,8 @@ pub use artifacts::{
 };
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
+use artifacts::digest_bytes;
+
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::fs;
 use std::io;
@@ -39,8 +43,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use text2create_ir::change::ChangeSet;
 use text2create_ir::domain::DomainRegistry;
-use text2create_ir::ids::ProjectId;
-use text2create_ir::scalar::{Text, Timestamp};
+use text2create_ir::ids::{ProjectId, ProvenanceId};
+use text2create_ir::scalar::{Digest, Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_ir::{
     Applied, LoadError, MigrateError, MigrationStep, PendingStep, Project, WriteEnv, WriteError,
@@ -147,6 +151,24 @@ pub struct MigrationPlan {
     pub steps: Vec<PendingStep>,
 }
 
+/// One entry of the project history (ADR-0018), written in the same
+/// transaction as the save it records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    /// The stored revision that the save produced. Entries are ordered by it.
+    pub revision: i64,
+    /// The provenance record of the change.
+    pub provenance: ProvenanceId,
+    /// The change set, with its operations in their original order. `None`
+    /// for the creation of the project.
+    pub changes: Option<ChangeSet>,
+    /// The previous versions of what the change modified, as a JSON object
+    /// (see [`Project::previous_versions`]); `{}` for the creation.
+    pub previous: String,
+    /// The SHA-256 digest of the resulting state ([`Project::to_state_json`]).
+    pub state_digest: Digest,
+}
+
 /// The result of [`ProjectStore::migrate`].
 #[derive(Debug)]
 pub struct MigrationReport {
@@ -208,8 +230,13 @@ impl ProjectStore {
         fs::create_dir_all(&self.root)?;
         let staging = self.root.join(format!("{CREATING_PREFIX}{id}"));
         fs::create_dir(&staging)?;
-        let written = write_new(&staging.join(DATABASE_FILE), &project, &updated_at)
-            .and_then(|()| fs::rename(&staging, &target).map_err(StoreError::from));
+        let written = write_new(
+            &staging.join(DATABASE_FILE),
+            &project,
+            provenance,
+            &updated_at,
+        )
+        .and_then(|()| fs::rename(&staging, &target).map_err(StoreError::from));
         if let Err(error) = written {
             remove_staging(&staging);
             return Err(error);
@@ -417,8 +444,46 @@ impl OpenProject {
         ids: &mut dyn IdGenerator,
     ) -> Result<Applied, StoreError> {
         let (next, applied) = self.prepare(source, changes, clock, ids)?;
-        self.commit(next, &applied)?;
+        self.commit(next, changes, &applied)?;
         Ok(applied)
+    }
+
+    /// The history of the project, oldest entry first (ADR-0018). Saves made
+    /// before the history existed have no entries.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT revision, provenance, changes, previous, state_digest
+             FROM history ORDER BY revision",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (revision, provenance, changes, previous, state_digest) = row?;
+            let corrupt = |what: &str| {
+                StoreError::Corrupt(format!("history entry {revision} has an invalid {what}"))
+            };
+            entries.push(HistoryEntry {
+                revision,
+                provenance: provenance
+                    .parse()
+                    .map_err(|_| corrupt("provenance record"))?,
+                changes: changes
+                    .map(|json| ChangeSet::from_json(json.as_bytes()))
+                    .transpose()
+                    .map_err(|_| corrupt("change set"))?,
+                previous,
+                state_digest: Digest::try_from(state_digest).map_err(|_| corrupt("digest"))?,
+            });
+        }
+        Ok(entries)
     }
 
     /// Applies a change set to a copy of the project, without saving it.
@@ -439,10 +504,17 @@ impl OpenProject {
         Ok((next, applied))
     }
 
-    /// Saves a project returned by [`OpenProject::prepare`] in one
-    /// transaction and makes it the open project.
-    fn commit(&mut self, next: Project, applied: &Applied) -> Result<(), StoreError> {
+    /// Saves a project returned by [`OpenProject::prepare`] for `changes`,
+    /// together with its history entry, in one transaction and makes it the
+    /// open project.
+    fn commit(
+        &mut self,
+        next: Project,
+        changes: &ChangeSet,
+        applied: &Applied,
+    ) -> Result<(), StoreError> {
         let updated_at = provenance_time(&next, applied.provenance);
+        let previous = next.previous_versions(&self.project);
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -461,6 +533,14 @@ impl OpenProject {
             // Dropping the transaction rolls it back.
             return Err(StoreError::Conflict);
         }
+        record_history(
+            &transaction,
+            self.revision + 1,
+            applied.provenance,
+            Some(changes),
+            &previous,
+            &next,
+        )?;
         transaction.commit()?;
         self.project = next;
         self.revision += 1;
@@ -585,7 +665,7 @@ fn read_row(connection: &Connection) -> Result<Row, StoreError> {
         .ok_or_else(|| StoreError::Corrupt("the project record is missing".to_owned()))
 }
 
-fn provenance_time(project: &Project, provenance: text2create_ir::ids::ProvenanceId) -> Timestamp {
+fn provenance_time(project: &Project, provenance: ProvenanceId) -> Timestamp {
     project
         .document()
         .provenance
@@ -612,7 +692,36 @@ fn open_existing(path: &Path) -> Result<Connection, StoreError> {
     Ok(connection)
 }
 
-fn write_new(path: &Path, project: &Project, updated_at: &Timestamp) -> Result<(), StoreError> {
+/// Adds the history entry of a save, inside the caller's transaction.
+fn record_history(
+    connection: &Connection,
+    revision: i64,
+    provenance: ProvenanceId,
+    changes: Option<&ChangeSet>,
+    previous: &str,
+    state: &Project,
+) -> Result<(), StoreError> {
+    let (state_digest, _) = digest_bytes(state.to_state_json().as_bytes());
+    connection.execute(
+        "INSERT INTO history (revision, provenance, changes, previous, state_digest)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            revision,
+            provenance.to_string(),
+            changes.map(ChangeSet::to_json),
+            previous,
+            state_digest.as_str()
+        ],
+    )?;
+    Ok(())
+}
+
+fn write_new(
+    path: &Path,
+    project: &Project,
+    provenance: ProvenanceId,
+    updated_at: &Timestamp,
+) -> Result<(), StoreError> {
     let mut connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -621,7 +730,8 @@ fn write_new(path: &Path, project: &Project, updated_at: &Timestamp) -> Result<(
     )?;
     schema::configure(&connection)?;
     schema::initialize(&mut connection)?;
-    connection.execute(
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
         "INSERT INTO project_ir (id, project_id, name, updated_at, revision, document)
          VALUES (1, ?1, ?2, ?3, 1, ?4)",
         params![
@@ -631,6 +741,9 @@ fn write_new(path: &Path, project: &Project, updated_at: &Timestamp) -> Result<(
             project.to_canonical_json()
         ],
     )?;
+    // Nothing existed before the creation, so it has no previous versions.
+    record_history(&transaction, 1, provenance, None, "{}", project)?;
+    transaction.commit()?;
     connection
         .close()
         .map_err(|(_, error)| StoreError::from(error))

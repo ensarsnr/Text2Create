@@ -33,7 +33,7 @@ The Project IR keeps conversation as an input and records its outcomes as struct
 9. **Model-friendly:** relevant parts of the IR can be serialized into compact, structured context for AI models.
 10. **Safe against untrusted input:** content originating from models, files, or external sources is validated before it is written into the IR.
 
-At the model level, v1 addresses requirements 2, 3, 5, 7, 8, and 10. Requirement 1 is addressed by persistence outside the IR crate ([#12](https://github.com/ensarsnr/Text2Create/issues/12), ADR-0015). Requirement 4 is addressed by append-only provenance records (see [Provenance](#provenance)): every change is attributed to its cause. Recording the operations of each change and requirement 6 are specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#14](https://github.com/ensarsnr/Text2Create/issues/14)) and not implemented yet. Requirement 9 is addressed by a separate context projection in Milestone 3.
+At the model level, v1 addresses requirements 2, 3, 5, 7, 8, and 10. Requirement 1 is addressed by persistence outside the IR crate ([#12](https://github.com/ensarsnr/Text2Create/issues/12), ADR-0015). Requirement 4 is addressed by append-only provenance records (see [Provenance](#provenance)): every change is attributed to its cause. Recording the operations of each change and requirement 6 are specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#14](https://github.com/ensarsnr/Text2Create/issues/14)); the history is recorded, and rolling back from it is not implemented yet. Requirement 9 is addressed by a separate context projection in Milestone 3.
 
 ## Principles
 
@@ -341,7 +341,7 @@ Provenance records are only appended. An approval check (#26) can inspect the so
 
 ## History and Rollback
 
-Specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#14](https://github.com/ensarsnr/Text2Create/issues/14)). The history is stored by `text2create-store`, outside the document; the IR core computes the rolled-back document without I/O. `Project::restore` implements the IR part; storing the history, rebuilding states from it, and restoring artifact files are not implemented yet.
+Specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback) ([#14](https://github.com/ensarsnr/Text2Create/issues/14)). The history is stored by `text2create-store`, outside the document; the IR core computes the rolled-back document without I/O. `Project::restore` implements the IR part. The store records a history entry when a project is created and for every change set it saves (including artifact writes), using `Project::previous_versions` and the digest of `Project::to_state_json`. Entries for migrations, retained artifact content, rebuilding states from the history, and restoring artifact files are not implemented yet.
 
 - **Granularity:** one history entry per saved change set, with its operations in their original order and the previous version of every record it changed.
 - **A rollback is a new change.** It is accepted only from the user and is not a change set operation. It keeps every provenance record and adds one with a `restore` activity that names the provenance record of the target state. This activity is added to format version 1 without a version change, because no version has been released.

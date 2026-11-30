@@ -263,7 +263,7 @@ impl OpenProject {
                     .map_err(|e| io_error(STAGING_DIRECTORY.to_owned(), e))
             })
             .map_err(StoreError::from)
-            .and_then(|()| self.commit(next, &applied));
+            .and_then(|()| self.commit(next, &changes, &applied));
         match saved {
             Ok(()) => {
                 placed.finish(&dirs);
@@ -769,7 +769,7 @@ fn files_path(path: &str) -> String {
     format!("{FILES_DIRECTORY}/{path}")
 }
 
-fn digest_bytes(bytes: &[u8]) -> (Digest, u64) {
+pub(crate) fn digest_bytes(bytes: &[u8]) -> (Digest, u64) {
     (hex_digest(&sha2::Sha256::digest(bytes)), bytes.len() as u64)
 }
 
