@@ -14,7 +14,7 @@ use crate::project::{LoadError, Project, domain_message};
 use crate::scalar::{DomainId, Text};
 use crate::source::Source;
 use crate::strict::{self, at};
-use crate::write::{WriteEnv, bump, provenance_record, sort};
+use crate::write::{WriteEnv, provenance_record, sort};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +80,11 @@ pub enum MigrateError {
     /// The migrated document does not pass the loading pipeline.
     #[error("the migrated project is invalid: {0}")]
     Invalid(LoadError),
+    /// A record changed by a step already has the highest possible
+    /// revision, so a new revision would name two different contents.
+    /// `path` is its `rev`.
+    #[error("{}record `{record}` has the highest possible revision", at(path))]
+    RevisionOverflow { record: String, path: FieldPath },
 }
 
 impl MigrateError {
@@ -90,7 +95,7 @@ impl MigrateError {
             Self::Load(error) | Self::Invalid(error) => error.path(),
             Self::UpToDate => FieldPath::root(),
             Self::NoFormatMigration { .. } => FieldPath::root().key("format").key("version"),
-            Self::Format { path, .. } => path.clone(),
+            Self::Format { path, .. } | Self::RevisionOverflow { path, .. } => path.clone(),
             Self::Domain { path, error, .. } => match error {
                 DomainError::Invalid { path: inner, .. } => path.join(inner),
                 _ => path.clone(),
@@ -238,29 +243,57 @@ fn changed_records(before: &Value, after: &Value) -> Vec<String> {
     changed
 }
 
-/// The provenance of the record with identifier `id`, if it exists.
+/// The location of the revision and the provenance of the record with
+/// identifier `id`, if it exists.
 fn provenance_of<'d>(
     document: &'d mut ProjectDocument,
     id: &str,
-) -> Option<&'d mut RecordProvenance> {
+) -> Option<(FieldPath, &'d mut RecordProvenance)> {
     let matches = |record: &dyn std::fmt::Display| record.to_string() == id;
-    if let Some(r) = document.requirements.iter_mut().find(|r| matches(&r.id)) {
-        return Some(&mut r.provenance);
+    let rev = |collection: &str, index: usize| {
+        FieldPath::root()
+            .key(collection)
+            .index(index)
+            .key("provenance")
+            .key("rev")
+    };
+    if let Some(i) = document.requirements.iter().position(|r| matches(&r.id)) {
+        return Some((
+            rev("requirements", i),
+            &mut document.requirements[i].provenance,
+        ));
     }
-    if let Some(r) = document.entities.iter_mut().find(|r| matches(&r.id)) {
-        return Some(&mut r.provenance);
+    if let Some(i) = document.entities.iter().position(|r| matches(&r.id)) {
+        return Some((rev("entities", i), &mut document.entities[i].provenance));
     }
-    if let Some(r) = document.artifacts.iter_mut().find(|r| matches(&r.id)) {
-        return Some(&mut r.provenance);
+    if let Some(i) = document.artifacts.iter().position(|r| matches(&r.id)) {
+        return Some((rev("artifacts", i), &mut document.artifacts[i].provenance));
     }
-    if let Some(r) = document.links.iter_mut().find(|r| matches(&r.id)) {
-        return Some(&mut r.provenance);
+    if let Some(i) = document.links.iter().position(|r| matches(&r.id)) {
+        return Some((rev("links", i), &mut document.links[i].provenance));
     }
-    document
-        .plans
-        .iter_mut()
-        .find(|r| matches(&r.id))
-        .map(|r| &mut r.provenance)
+    let i = document.plans.iter().position(|r| matches(&r.id))?;
+    Some((rev("plans", i), &mut document.plans[i].provenance))
+}
+
+/// Gives a record changed by the step `by` its next revision. A record at
+/// the highest possible revision cannot change.
+fn bump(
+    record: &str,
+    path: FieldPath,
+    provenance: &mut RecordProvenance,
+    by: ProvenanceId,
+) -> Result<(), MigrateError> {
+    provenance.rev =
+        provenance
+            .rev
+            .checked_add(1)
+            .ok_or_else(|| MigrateError::RevisionOverflow {
+                record: record.to_owned(),
+                path,
+            })?;
+    provenance.modified = by;
+    Ok(())
 }
 
 pub(crate) fn migrate_with(
@@ -342,11 +375,16 @@ pub(crate) fn migrate_with(
             .push(provenance_record(id, &source, Vec::new(), env.clock));
         // A record removed by a later step is no longer there to update.
         for record in &step.changed {
-            if let Some(provenance) = provenance_of(&mut document, record) {
-                bump(provenance, id);
+            if let Some((path, provenance)) = provenance_of(&mut document, record) {
+                bump(record, path, provenance, id)?;
             }
         }
-        bump(&mut document.project.provenance, id);
+        let project = document.project.id.to_string();
+        let path = FieldPath::root()
+            .key("project")
+            .key("provenance")
+            .key("rev");
+        bump(&project, path, &mut document.project.provenance, id)?;
         steps.push(MigrationStep {
             domain: step.domain,
             from: step.from,
@@ -968,6 +1006,55 @@ mod tests {
             pending_with(current.as_bytes(), &sample(1, false), STEPS),
             Err(MigrateError::Load(LoadError::NewerDomain { .. }))
         ));
+    }
+
+    /// `V0_ENTITIES` with the revision at `pointer` set to `rev`.
+    fn with_rev(pointer: &str, rev: u32) -> Vec<u8> {
+        let mut value: Value = serde_json::from_str(V0_ENTITIES).unwrap();
+        *value.pointer_mut(pointer).unwrap() = Value::from(rev);
+        serde_json::to_vec_pretty(&value).unwrap()
+    }
+
+    #[test]
+    fn a_revision_that_cannot_be_increased_rejects_the_migration() {
+        let registry = sample(1, false);
+        let project = "prj_01a21c90-0000-7000-8000-000000000001";
+        // The format step changes both entities (fan first) and the project.
+        for (pointer, record, collection, index) in [
+            ("/entities/1/provenance/rev", SENSOR, "entities", Some(1)),
+            ("/project/provenance/rev", project, "project", None),
+        ] {
+            // One below the limit: the step reaches the highest revision.
+            let migrated = run_with(&with_rev(pointer, u32::MAX - 1), &registry, STEPS).unwrap();
+            let document = migrated.project.document();
+            let provenance = match index {
+                Some(i) => &document.entities[i].provenance,
+                None => &document.project.provenance,
+            };
+            assert_eq!(provenance.rev, u32::MAX, "{collection}");
+            assert_eq!(provenance.modified, migrated.steps[0].provenance);
+
+            // At the limit, the migration fails after the valid change of
+            // the fan, and the input is unchanged.
+            let input = with_rev(pointer, u32::MAX);
+            let copy = input.clone();
+            let error = run_with(&input, &registry, STEPS).unwrap_err();
+            assert!(
+                matches!(&error, MigrateError::RevisionOverflow { record: r, .. } if r == record),
+                "{error}"
+            );
+            assert_located(&error, pointer);
+            assert_eq!(input, copy);
+        }
+
+        // A project record that reaches the limit in the format step cannot
+        // be changed again by the following domain step.
+        let input = with_rev("/project/provenance/rev", u32::MAX - 1);
+        let error = run_with(&input, &sample(2, false), STEPS).unwrap_err();
+        assert!(
+            matches!(&error, MigrateError::RevisionOverflow { record: r, .. } if r == project),
+            "{error}"
+        );
     }
 
     /// Asserts that the message of `error` contains its path.
