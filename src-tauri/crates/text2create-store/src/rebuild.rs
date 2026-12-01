@@ -68,6 +68,13 @@ impl OpenProject {
     /// transaction; if another connection saved the project since it was
     /// opened, the error is [`StoreError::Conflict`]. Changes nothing.
     pub fn rebuild_state(&self, revision: i64) -> Result<RebuiltState, StoreError> {
+        let entries = self.current_history()?;
+        Ok(self.rebuild_from(&entries, revision)?)
+    }
+
+    /// The history, read in one read transaction that also checks that the
+    /// stored revision is still the revision of the open project.
+    pub(crate) fn current_history(&self) -> Result<Vec<HistoryEntry>, StoreError> {
         // A deferred transaction reads one consistent snapshot.
         let snapshot = self.connection.unchecked_transaction()?;
         let stored: i64 =
@@ -77,15 +84,23 @@ impl OpenProject {
         if stored != self.revision {
             return Err(StoreError::Conflict);
         }
-        let entries = self.history()?;
-        drop(snapshot);
-        Ok(rebuild(
+        self.history()
+    }
+
+    /// Rebuilds the state after entry `revision` from `entries`, the
+    /// complete history read by [`OpenProject::current_history`].
+    pub(crate) fn rebuild_from(
+        &self,
+        entries: &[HistoryEntry],
+        revision: i64,
+    ) -> Result<RebuiltState, RebuildError> {
+        rebuild(
             &self.project,
             self.revision,
-            &entries,
+            entries,
             revision,
             &self.registry,
-        )?)
+        )
     }
 }
 

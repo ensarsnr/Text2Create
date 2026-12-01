@@ -7,11 +7,13 @@ mod common;
 
 use common::{EXAMPLE, Harness, digest, id, model, read, system, text, tool, user};
 use serde_json::{Value, json};
+use text2create_ir::ids::LinkId;
 use text2create_ir::ids::{ArtifactId, EntityId, ProvenanceId, RecordRef, RequirementId};
 use text2create_ir::model::{Activity, Actor, Artifact, RecordProvenance};
 use text2create_ir::source::Source;
 use text2create_ir::{
-    LoadError, PreviousRevisions, Project, RestoreError, Rule, WriteEnv, WriteErrorKind,
+    KeptArtifact, KeptTarget, LoadError, PreviousRevisions, Project, RestoreError, Rule,
+    StateError, WriteEnv, WriteErrorKind,
 };
 
 fn by_id(prefix: &str, n: u32) -> Value {
@@ -753,4 +755,114 @@ fn loading_checks_restore_records() {
         restore_record(json!({"type": "user"}), &id("prv", 98)),
         Rule::ProvenanceResolves,
     );
+}
+
+#[test]
+fn a_preview_shows_what_a_restore_does_without_changing_the_project() {
+    let mut s = scenario();
+    let canonical = s.h.canonical();
+    let preview =
+        s.h.project
+            .preview_restore(s.first, &s.target, &PreviousRevisions::new(), &s.h.registry)
+            .unwrap();
+    assert_eq!(s.h.canonical(), canonical, "a preview changed the project");
+
+    let changes = &preview.changes;
+    assert_eq!(changes.parts, ["project"]);
+    for record in [id("req", 14), id("ent", 22)] {
+        assert!(changes.changed.contains(&record), "{record}: {changes:?}");
+    }
+    for record in [
+        s.added_requirement.to_string(),
+        s.added_artifact.to_string(),
+    ] {
+        assert!(changes.removed.contains(&record), "{record}: {changes:?}");
+    }
+    assert!(changes.returning.is_empty());
+    // User-owned artifacts are kept, not changed or removed.
+    let user = s.user_artifact.to_string();
+    let existing: ArtifactId = id("art", 31).parse().unwrap();
+    assert!(!changes.changed.contains(&existing.to_string()));
+    assert!(!changes.removed.contains(&user));
+    assert_eq!(
+        preview.kept,
+        [
+            KeptArtifact {
+                artifact: existing,
+                target: KeptTarget::Different
+            },
+            KeptArtifact {
+                artifact: s.user_artifact,
+                target: KeptTarget::Absent
+            },
+        ]
+    );
+
+    // The restore itself gives the same project, apart from its own
+    // provenance record.
+    let provenance = restored(&mut s.h, s.first, &s.target);
+    let placeholder = ProvenanceId::from_uuid(uuid::Uuid::nil()).to_string();
+    assert_eq!(
+        preview
+            .project
+            .to_state_json()
+            .replace(&placeholder, &provenance.to_string()),
+        s.h.project.to_state_json()
+    );
+    // It is rejected for the same reasons.
+    let error =
+        s.h.project
+            .preview_restore(
+                s.first,
+                &state(&s.h.project),
+                &PreviousRevisions::new(),
+                &s.h.registry,
+            )
+            .unwrap_err();
+    assert!(matches!(error, RestoreError::Unchanged), "{error}");
+}
+
+#[test]
+fn previous_revisions_are_read_from_previous_versions() {
+    let requirement: RequirementId = id("req", 14).parse().unwrap();
+    let link: LinkId = id("lnk", 41).parse().unwrap();
+    let record = |rev: u32| json!({"provenance": {"rev": rev}});
+    let previous = json!({
+        "project": record(9),
+        "requirements": {requirement.to_string(): record(3), id("req", 15): null},
+        "links": {link.to_string(): record(7)},
+        "validations": {id("val", 51): {}}
+    });
+    let mut read = PreviousRevisions::new();
+    read.record_previous_versions(previous.to_string().as_bytes())
+        .unwrap();
+    // A lower revision from another entry does not replace the highest.
+    read.record_previous_versions(
+        json!({"requirements": {requirement.to_string(): record(2)}})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut expected = PreviousRevisions::new();
+    expected.record(requirement, 3);
+    expected.record(link, 7);
+    assert_eq!(read, expected);
+
+    for damaged in [
+        json!([]),
+        json!({"requirements": []}),
+        json!({"requirements": {"x": record(1)}}),
+        json!({"requirements": {id("lnk", 41): record(1)}}),
+        json!({"requirements": {requirement.to_string(): {}}}),
+        json!({"requirements": {requirement.to_string(): record(1)}})
+            .to_string()
+            .replace("1}", "4294967296}")
+            .parse()
+            .unwrap(),
+    ] {
+        let error = PreviousRevisions::new()
+            .record_previous_versions(damaged.to_string().as_bytes())
+            .unwrap_err();
+        assert!(matches!(error, StateError::Previous(_)), "{damaged}");
+    }
 }

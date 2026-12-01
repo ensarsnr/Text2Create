@@ -1,14 +1,19 @@
 //! Restoring an earlier state of a project (ADR-0018). The history is stored
 //! outside the IR; see [`Project::restore`].
 
+use crate::domain::DomainRegistry;
+use crate::history::{RecordChanges, StateError, record_changes};
 use crate::ids::{ArtifactId, EntityId, LinkId, PlanId, ProvenanceId, RequirementId};
 use crate::model::{
     Activity, Artifact, Entity, Link, Ownership, Plan, ProjectDocument, RecordProvenance,
     Requirement,
 };
 use crate::project::{LoadError, Project, parse_document};
-use crate::source::Source;
+use crate::scalar::Timestamp;
+use crate::source::{Clock, IdGenerator, Source};
+use crate::strict;
 use crate::write::{WriteEnv, provenance_record, sort};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
@@ -45,6 +50,44 @@ impl PreviousRevisions {
     pub fn record(&mut self, record: impl Into<RevisedRecord>, rev: u32) {
         let highest = self.0.entry(record.into()).or_default();
         *highest = (*highest).max(rev);
+    }
+
+    /// Records the revisions of the previous versions that a history entry
+    /// lists, in the form of [`Project::previous_versions`].
+    pub fn record_previous_versions(&mut self, previous: &[u8]) -> Result<(), StateError> {
+        let invalid = |message: String| StateError::Previous(message);
+        let previous = strict::parse(previous).map_err(|e| invalid(e.to_string()))?;
+        let Value::Object(previous) = previous else {
+            return Err(invalid("not a JSON object".to_owned()));
+        };
+        for (collection, records) in previous {
+            let parse: fn(&str) -> Option<RevisedRecord> = match collection.as_str() {
+                "requirements" => |id| id.parse::<RequirementId>().ok().map(Into::into),
+                "entities" => |id| id.parse::<EntityId>().ok().map(Into::into),
+                "artifacts" => |id| id.parse::<ArtifactId>().ok().map(Into::into),
+                "links" => |id| id.parse::<LinkId>().ok().map(Into::into),
+                "plans" => |id| id.parse::<PlanId>().ok().map(Into::into),
+                // Validation results have no revision.
+                _ => continue,
+            };
+            let Value::Object(records) = records else {
+                return Err(invalid(format!("`{collection}` is not an object")));
+            };
+            for (id, record) in records {
+                if record.is_null() {
+                    continue;
+                }
+                let record_id =
+                    parse(&id).ok_or_else(|| invalid(format!("`{id}` is not an identifier")))?;
+                let rev = record
+                    .pointer("/provenance/rev")
+                    .and_then(Value::as_u64)
+                    .and_then(|rev| u32::try_from(rev).ok())
+                    .ok_or_else(|| invalid(format!("`{id}` has no valid revision")))?;
+                self.record(record_id, rev);
+            }
+        }
+        Ok(())
     }
 
     fn get(&self, record: impl Into<RevisedRecord>) -> u32 {
@@ -88,7 +131,117 @@ pub enum RestoreError {
     Invalid(#[source] LoadError),
 }
 
+/// The result of a restore, computed without changing the project
+/// ([`Project::preview_restore`]).
+#[derive(Clone, Debug)]
+pub struct RestorePreview {
+    /// The project after the restore. Its new provenance record is a
+    /// placeholder: the restore itself adds one with the time and identifier
+    /// of the actual change.
+    pub project: Project,
+    /// The records that the restore changes, removes, or brings back.
+    pub changes: RecordChanges,
+    /// The `user`-owned artifacts of the project, which the restore keeps as
+    /// they are.
+    pub kept: Vec<KeptArtifact>,
+}
+
+/// A `user`-owned artifact that a restore keeps as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptArtifact {
+    pub artifact: ArtifactId,
+    pub target: KeptTarget,
+}
+
+/// How the target state of a restore compares with a kept artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptTarget {
+    /// The target state does not contain the artifact.
+    Absent,
+    /// The target state has another version of the artifact, for example
+    /// other recorded content.
+    Different,
+    /// The target state has the same artifact, apart from its provenance.
+    Same,
+}
+
+/// The clock and identifiers of the placeholder provenance record of a
+/// preview.
+struct Placeholder(Timestamp);
+
+impl Clock for Placeholder {
+    fn now(&mut self) -> Timestamp {
+        self.0.clone()
+    }
+}
+
+impl IdGenerator for Placeholder {
+    fn next_uuid(&mut self) -> uuid::Uuid {
+        uuid::Uuid::nil()
+    }
+}
+
 impl Project {
+    /// Computes what [`Project::restore`] of `target`, the state after the
+    /// change recorded by `target_provenance`, would do, with the same
+    /// rules and checks, without changing the project. Fails with the error
+    /// that the restore would fail with.
+    pub fn preview_restore(
+        &self,
+        target_provenance: ProvenanceId,
+        target: &[u8],
+        previous: &PreviousRevisions,
+        registry: &DomainRegistry,
+    ) -> Result<RestorePreview, RestoreError> {
+        let latest = self.document.provenance.iter().map(|p| &p.at).max();
+        let mut placeholder = Placeholder(latest.cloned().unwrap_or_else(|| {
+            Timestamp::try_from("1970-01-01T00:00:00.000Z".to_owned()).expect("a valid timestamp")
+        }));
+        let mut ids = Placeholder(placeholder.0.clone());
+        let mut project = self.clone();
+        project.restore(
+            &Source::user_restore(target_provenance),
+            target,
+            previous,
+            &mut WriteEnv {
+                registry,
+                clock: &mut placeholder,
+                ids: &mut ids,
+            },
+        )?;
+        let target = parse_document(target, registry).map_err(RestoreError::InvalidTarget)?;
+        let kept = self
+            .document
+            .artifacts
+            .iter()
+            .filter(|a| a.ownership == Ownership::User)
+            .map(|artifact| {
+                let found = target.artifacts.iter().find(|a| a.id == artifact.id);
+                let target = match found {
+                    None => KeptTarget::Absent,
+                    Some(other) => {
+                        let mut other = other.clone();
+                        other.provenance = artifact.provenance.clone();
+                        if other == *artifact {
+                            KeptTarget::Same
+                        } else {
+                            KeptTarget::Different
+                        }
+                    }
+                };
+                KeptArtifact {
+                    artifact: artifact.id,
+                    target,
+                }
+            })
+            .collect();
+        Ok(RestorePreview {
+            changes: record_changes(self, &project),
+            project,
+            kept,
+        })
+    }
+
     /// Restores the state after the change recorded by the target of
     /// `source`, which must come from [`Source::user_restore`].
     ///
