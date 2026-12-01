@@ -28,6 +28,7 @@
 mod artifacts;
 mod content;
 mod rebuild;
+mod rollback;
 mod schema;
 
 pub use artifacts::{
@@ -36,6 +37,9 @@ pub use artifacts::{
 };
 pub use content::MAX_RETAINED_CONTENT;
 pub use rebuild::{RebuildError, RebuiltState};
+pub use rollback::{
+    FileAction, FilePlan, FoundFile, IrreversibleActions, RollbackBlocker, RollbackPlan,
+};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
 use content::Retain;

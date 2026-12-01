@@ -171,6 +171,54 @@ impl Project {
     }
 }
 
+/// The records in which a project differs from another one, by serialized
+/// identifier (for example `req_<uuid>`), in sorted order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordChanges {
+    /// `format`, `domains`, or `project`, if they differ.
+    pub parts: Vec<String>,
+    /// Records that both contain, with other content.
+    pub changed: Vec<String>,
+    /// Records that only the first project contains.
+    pub removed: Vec<String>,
+    /// Records that only the second project contains. After a restore, these
+    /// are records of an earlier state that return.
+    pub returning: Vec<String>,
+}
+
+/// The records in which `after` differs from `before`.
+pub(crate) fn record_changes(before: &Project, after: &Project) -> RecordChanges {
+    let (old, new) = (to_value(before), to_value(after));
+    let mut changes = RecordChanges::default();
+    for &part in PARTS {
+        if old[part] != new[part] {
+            changes.parts.push(part.to_owned());
+        }
+    }
+    for &collection in COLLECTIONS {
+        let (old, new) = (by_id(&old[collection]), by_id(&new[collection]));
+        for (&id, &record) in &old {
+            match new.get(id) {
+                Some(&other) if other == record => {}
+                Some(_) => changes.changed.push(id.to_owned()),
+                None => changes.removed.push(id.to_owned()),
+            }
+        }
+        let returning = new.keys().filter(|id| !old.contains_key(*id));
+        changes
+            .returning
+            .extend(returning.map(|id| (*id).to_owned()));
+    }
+    for list in [
+        &mut changes.changed,
+        &mut changes.removed,
+        &mut changes.returning,
+    ] {
+        list.sort();
+    }
+    changes
+}
+
 fn to_value(project: &Project) -> Value {
     serde_json::to_value(project.document()).expect("Project IR types always serialize to JSON")
 }

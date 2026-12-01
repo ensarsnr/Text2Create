@@ -632,6 +632,23 @@ fn parent_of<'p>(
     Ok((current, name))
 }
 
+/// The digest and size of the file at artifact path `path`, or `None` if
+/// there is no file. Paths are opened as for every other access, so a
+/// symbolic link is refused.
+pub(crate) fn inspect_path(
+    directory: &Path,
+    path: &str,
+) -> Result<Option<(Digest, u64)>, ArtifactError> {
+    let found = open_files(directory, false)
+        .and_then(|files| parent_of(&files, path, false))
+        .and_then(|(parent, name)| inspect(&parent, name, path));
+    match found {
+        Ok(found) => Ok(found.map(|file| (file.digest, file.size_bytes))),
+        Err(ArtifactError::Missing { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// A file's content digest, size, and metadata.
 struct Inspected {
     digest: Digest,

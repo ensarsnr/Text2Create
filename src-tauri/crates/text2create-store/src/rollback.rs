@@ -1,0 +1,293 @@
+//! Planning a rollback to an earlier state (ADR-0018). A plan lists what a
+//! rollback would change in the Project IR and in the artifact files, and
+//! what blocks it. Planning only reads: the rollback itself, its approval,
+//! and file restoration are later steps of #14.
+
+use crate::artifacts::inspect_path;
+use crate::rebuild::RebuiltState;
+use crate::{OpenProject, StoreError};
+use std::collections::BTreeMap;
+use text2create_ir::ids::ArtifactId;
+use text2create_ir::model::{Artifact, Ownership};
+use text2create_ir::scalar::{Digest, ProjectPath};
+use text2create_ir::{KeptArtifact, PreviousRevisions, RecordChanges};
+
+/// What a rollback to an earlier history entry would do, and what blocks it.
+///
+/// A rollback may run only if the project still matches its plan: planning
+/// again must give an equal plan. The plan records the current revision and
+/// state digest, the target entry and its digest, and the file found at every
+/// path that the rollback would change or that it expects to be unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackPlan {
+    /// The revision of the project when it was planned.
+    pub current_revision: i64,
+    /// The digest of the current state, equal to that of its history entry.
+    pub current_digest: Digest,
+    /// The verified state after the selected entry.
+    pub target: RebuiltState,
+    /// The records the rollback changes, removes, or brings back. Empty if
+    /// the final project is blocked ([`RollbackBlocker::Project`]).
+    pub records: RecordChanges,
+    /// The `user`-owned artifacts, which keep their records, recorded
+    /// content, and files.
+    pub kept: Vec<KeptArtifact>,
+    /// The files of artifacts that are not `user`-owned, by path. Empty if
+    /// the final project is blocked.
+    pub files: Vec<FilePlan>,
+    /// Actions with effects outside the project that the rollback does not
+    /// undo.
+    pub irreversible_actions: IrreversibleActions,
+    /// Why the rollback cannot run. A plan with blockers cannot be approved.
+    pub blockers: Vec<RollbackBlocker>,
+}
+
+/// The irreversible actions after the target entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrreversibleActions {
+    /// Task runs are not recorded in the history yet, so it is not known
+    /// whether actions with effects outside the project, such as flashing a
+    /// device, happened after the target entry. A rollback would not undo
+    /// them.
+    NotRecorded,
+}
+
+/// What a rollback does with the file at one artifact path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePlan {
+    /// The artifact of the final project at this path, or else the current
+    /// one.
+    pub artifact: ArtifactId,
+    pub path: ProjectPath,
+    pub action: FileAction,
+    /// The file found when planning.
+    pub found: FoundFile,
+}
+
+/// A change to an artifact file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileAction {
+    /// The recorded content does not change; the file is not touched.
+    Unchanged,
+    /// A file with the retained content `content` is created.
+    Create { content: Digest },
+    /// The file, which has the recorded content `recorded`, gets the
+    /// retained content `content`.
+    Replace { recorded: Digest, content: Digest },
+    /// The file, which has the recorded content `recorded`, is removed. Its
+    /// content stays retained.
+    Remove { recorded: Digest },
+}
+
+/// A file at an artifact path as found when planning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundFile {
+    Absent,
+    File {
+        digest: Digest,
+        size_bytes: u64,
+    },
+    /// The file could not be checked, for example because its path contains
+    /// a symbolic link.
+    Unreadable(String),
+}
+
+/// Why a rollback cannot run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RollbackBlocker {
+    /// The final project cannot be built or fails the loading checks, for
+    /// example because a kept `user`-owned artifact conflicts with the
+    /// target state.
+    Project(String),
+    /// A file the rollback changes does not have its recorded content.
+    ExternallyModified {
+        path: ProjectPath,
+        recorded: Digest,
+        found: Digest,
+    },
+    /// A file the rollback changes is recorded but does not exist.
+    Missing { path: ProjectPath, recorded: Digest },
+    /// A file exists where the rollback creates one, without recorded
+    /// content.
+    Unrecorded { path: ProjectPath, found: Digest },
+    /// A file the rollback changes could not be checked.
+    Unreadable { path: ProjectPath, reason: String },
+    /// Content the rollback writes is not retained, for example because it
+    /// was recorded before content was retained or is larger than
+    /// [`crate::MAX_RETAINED_CONTENT`].
+    ContentNotRetained { path: ProjectPath, content: Digest },
+    /// Content the rollback writes is retained, but damaged.
+    ContentDamaged {
+        path: ProjectPath,
+        content: Digest,
+        reason: String,
+    },
+}
+
+impl OpenProject {
+    /// Plans a rollback to the state after history entry `revision` without
+    /// changing anything. The target state is rebuilt and verified with
+    /// [`OpenProject::rebuild_state`], whose errors are returned; what the
+    /// rollback would do is computed with the rules of `Project::restore`.
+    /// Everything that blocks the rollback is listed in the plan.
+    pub fn plan_rollback(&self, revision: i64) -> Result<RollbackPlan, StoreError> {
+        let entries = self.current_history()?;
+        let target = self.rebuild_from(&entries, revision)?;
+        let current_digest = entries
+            .last()
+            .expect("a rebuilt state has entries")
+            .state_digest
+            .clone();
+        let mut previous = PreviousRevisions::new();
+        for entry in &entries {
+            previous
+                .record_previous_versions(entry.previous.as_bytes())
+                .map_err(|e| {
+                    StoreError::Corrupt(format!(
+                        "history entry {} has invalid previous versions: {e}",
+                        entry.revision
+                    ))
+                })?;
+        }
+        let mut plan = RollbackPlan {
+            current_revision: self.revision,
+            current_digest,
+            records: RecordChanges::default(),
+            kept: Vec::new(),
+            files: Vec::new(),
+            irreversible_actions: IrreversibleActions::NotRecorded,
+            blockers: Vec::new(),
+            target,
+        };
+        let preview = match self.project.preview_restore(
+            plan.target.provenance,
+            plan.target.state.as_bytes(),
+            &previous,
+            &self.registry,
+        ) {
+            Ok(preview) => preview,
+            Err(error) => {
+                plan.blockers
+                    .push(RollbackBlocker::Project(error.to_string()));
+                return Ok(plan);
+            }
+        };
+        plan.records = preview.changes;
+        plan.kept = preview.kept;
+        let current = &self.project.document().artifacts;
+        let last = &preview.project.document().artifacts;
+        for (now, then) in by_path(current, last).into_values() {
+            let file = self.plan_file(now, then, &mut plan.blockers)?;
+            plan.files.push(file);
+        }
+        Ok(plan)
+    }
+
+    fn plan_file(
+        &self,
+        now: Option<&Artifact>,
+        then: Option<&Artifact>,
+        blockers: &mut Vec<RollbackBlocker>,
+    ) -> Result<FilePlan, StoreError> {
+        let artifact = then.or(now).expect("one of them exists");
+        let path = artifact.path.clone();
+        let found = match inspect_path(self.directory(), path.as_str()) {
+            Ok(None) => FoundFile::Absent,
+            Ok(Some((digest, size_bytes))) => FoundFile::File { digest, size_bytes },
+            Err(error) => FoundFile::Unreadable(error.to_string()),
+        };
+        let content =
+            |a: Option<&Artifact>| a.and_then(|a| a.content.as_ref()).map(|c| c.digest.clone());
+        let (recorded, wanted) = (content(now), content(then));
+        let action = match (&recorded, &wanted) {
+            _ if recorded == wanted => FileAction::Unchanged,
+            (None, Some(content)) => FileAction::Create {
+                content: content.clone(),
+            },
+            (Some(recorded), Some(content)) => FileAction::Replace {
+                recorded: recorded.clone(),
+                content: content.clone(),
+            },
+            (Some(recorded), None) => FileAction::Remove {
+                recorded: recorded.clone(),
+            },
+            (None, None) => unreachable!("equal"),
+        };
+        if action != FileAction::Unchanged {
+            // A file is changed only if it has its recorded content.
+            match (&found, &recorded) {
+                (FoundFile::Absent, None) => {}
+                (FoundFile::File { digest, .. }, Some(recorded)) if digest == recorded => {}
+                (FoundFile::Absent, Some(recorded)) => blockers.push(RollbackBlocker::Missing {
+                    path: path.clone(),
+                    recorded: recorded.clone(),
+                }),
+                (FoundFile::File { digest, .. }, None) => {
+                    blockers.push(RollbackBlocker::Unrecorded {
+                        path: path.clone(),
+                        found: digest.clone(),
+                    })
+                }
+                (FoundFile::File { digest, .. }, Some(recorded)) => {
+                    blockers.push(RollbackBlocker::ExternallyModified {
+                        path: path.clone(),
+                        recorded: recorded.clone(),
+                        found: digest.clone(),
+                    })
+                }
+                (FoundFile::Unreadable(reason), _) => blockers.push(RollbackBlocker::Unreadable {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                }),
+            }
+        }
+        if let FileAction::Create { content } | FileAction::Replace { content, .. } = &action {
+            // The content to write must be retained and intact.
+            match self.retained_content(content) {
+                Ok(Some(_)) => {}
+                Ok(None) => blockers.push(RollbackBlocker::ContentNotRetained {
+                    path: path.clone(),
+                    content: content.clone(),
+                }),
+                Err(StoreError::Corrupt(reason)) => {
+                    blockers.push(RollbackBlocker::ContentDamaged {
+                        path: path.clone(),
+                        content: content.clone(),
+                        reason,
+                    })
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(FilePlan {
+            artifact: artifact.id,
+            path,
+            action,
+            found,
+        })
+    }
+}
+
+/// The artifacts that are not `user`-owned, now and after the rollback, by
+/// path. Paths are compared ignoring letter case, as on the default macOS
+/// file system, so an artifact that is removed and another that returns with
+/// the same path name one file.
+fn by_path<'a>(
+    now: &'a [Artifact],
+    then: &'a [Artifact],
+) -> BTreeMap<String, (Option<&'a Artifact>, Option<&'a Artifact>)> {
+    let mut paths: BTreeMap<String, (Option<&Artifact>, Option<&Artifact>)> = BTreeMap::new();
+    for artifact in now.iter().filter(|a| a.ownership != Ownership::User) {
+        paths
+            .entry(artifact.path.as_str().to_lowercase())
+            .or_default()
+            .0 = Some(artifact);
+    }
+    for artifact in then.iter().filter(|a| a.ownership != Ownership::User) {
+        paths
+            .entry(artifact.path.as_str().to_lowercase())
+            .or_default()
+            .1 = Some(artifact);
+    }
+    paths
+}

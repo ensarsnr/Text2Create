@@ -10,11 +10,13 @@ use text2create_ir::change::{ChangeSet, Operation, Ref};
 use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::{ArtifactId, ProjectId};
 use text2create_ir::model::{Activity, Actor};
-use text2create_ir::scalar::{Digest, Text, Timestamp};
+use text2create_ir::scalar::{Digest, ProjectPath, Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
+use text2create_ir::{KeptArtifact, KeptTarget, PreviousRevisions, WriteEnv};
 use text2create_store::{
-    ArtifactError, ArtifactStatus, ArtifactWrite, DATABASE_FILE, FILES_DIRECTORY,
-    MAX_RETAINED_CONTENT, OpenProject, ProjectStore, STAGING_DIRECTORY, StoreError, WriteMode,
+    ArtifactError, ArtifactStatus, ArtifactWrite, DATABASE_FILE, FILES_DIRECTORY, FileAction,
+    FoundFile, IrreversibleActions, MAX_RETAINED_CONTENT, OpenProject, ProjectStore, RebuildError,
+    RollbackBlocker, RollbackPlan, STAGING_DIRECTORY, StoreError, WriteMode,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -881,4 +883,547 @@ fn a_failing_content_save_leaves_no_partial_record() {
     env.raw().execute_batch("DROP TRIGGER fail;").unwrap();
     env.create(created, b"new").unwrap();
     assert_eq!(env.retained(b"new").as_deref(), Some(&b"new"[..]));
+}
+
+// ---------------------------------------------------------- rollback plans
+
+fn apply(env: &mut Env, json: &str) {
+    let changes = ChangeSet::from_json(json.as_bytes()).unwrap();
+    let (clock, ids) = (&mut env.clock, &mut env.ids);
+    env.project
+        .as_mut()
+        .unwrap()
+        .apply(&Source::user_edit(), &changes, clock, ids)
+        .unwrap();
+}
+
+/// Every row of the database and every file in the project directory apart
+/// from the database files, read without the open project.
+fn snapshot(env: &mut Env) -> (Vec<String>, Vec<String>) {
+    let raw = env.raw();
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT revision || ' ' || updated_at || ' ' || document FROM project_ir",
+        "SELECT revision || ' ' || provenance || ' ' || ifnull(changes, '') || ' ' || previous || ' ' || state_digest FROM history ORDER BY revision",
+        "SELECT digest || ' ' || size_bytes || ' ' || hex(bytes) FROM content ORDER BY digest",
+    ] {
+        let mut statement = raw.prepare(sql).unwrap();
+        let found: Vec<String> = statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.extend(found);
+    }
+    fn walk(dir: &Path, prefix: &str, files: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{prefix}{}", entry.file_name().into_string().unwrap());
+            let kind = entry.file_type().unwrap();
+            if name.starts_with(DATABASE_FILE) {
+                continue;
+            } else if kind.is_symlink() {
+                let target = fs::read_link(entry.path()).unwrap();
+                files.push(format!("{name} -> {}", target.display()));
+            } else if kind.is_dir() {
+                files.push(format!("{name}/"));
+                walk(&entry.path(), &format!("{name}/"), files);
+            } else {
+                files.push(format!(
+                    "{name}: {}",
+                    sha256(&fs::read(entry.path()).unwrap())
+                ));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&env.directory(), "", &mut files);
+    files.sort();
+    (rows, files)
+}
+
+/// Plans a rollback and checks that planning changed neither the database,
+/// nor a file, nor the open project.
+#[track_caller]
+fn plan(env: &mut Env, revision: i64) -> Result<RollbackPlan, StoreError> {
+    let before = (snapshot(env), env.project().project().to_canonical_json());
+    let plan = env.project().plan_rollback(revision);
+    let after = (snapshot(env), env.project().project().to_canonical_json());
+    assert_eq!(after, before, "planning changed something");
+    plan
+}
+
+#[track_caller]
+fn planned(env: &mut Env, revision: i64) -> RollbackPlan {
+    plan(env, revision).unwrap()
+}
+
+/// The action and found file for `path`.
+#[track_caller]
+fn file(plan: &RollbackPlan, path: &str) -> (FileAction, FoundFile) {
+    let file = plan
+        .files
+        .iter()
+        .find(|f| f.path.as_str() == path)
+        .unwrap_or_else(|| panic!("no plan for `{path}`: {:?}", plan.files));
+    (file.action.clone(), file.found.clone())
+}
+
+fn path(path: &str) -> ProjectPath {
+    ProjectPath::try_from(path.to_owned()).unwrap()
+}
+
+fn found(bytes: &[u8]) -> FoundFile {
+    FoundFile::File {
+        digest: digest(bytes),
+        size_bytes: bytes.len() as u64,
+    }
+}
+
+fn ids(ids: &[String]) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids
+}
+
+/// Saves a restore of the state after `revision`, built with
+/// `Project::restore`, together with its history entry, as a rollback will
+/// save it. Files are not changed.
+fn save_restore(env: &mut Env, revision: i64) {
+    let project = env.project();
+    let target = project.rebuild_state(revision).unwrap();
+    let entries = project.history().unwrap();
+    let mut previous = PreviousRevisions::new();
+    for entry in &entries {
+        previous
+            .record_previous_versions(entry.previous.as_bytes())
+            .unwrap();
+    }
+    let before = project.project().clone();
+    let mut restored = before.clone();
+    let registry = DomainRegistry::new();
+    let provenance = restored
+        .restore(
+            &Source::user_restore(target.provenance),
+            target.state.as_bytes(),
+            &previous,
+            &mut WriteEnv {
+                registry: &registry,
+                clock: &mut env.clock,
+                ids: &mut env.ids,
+            },
+        )
+        .unwrap();
+    let next = entries.last().unwrap().revision + 1;
+    let raw = env.raw();
+    raw.execute(
+        "UPDATE project_ir SET document = ?1, name = ?2, revision = ?3",
+        rusqlite::params![
+            restored.to_canonical_json(),
+            restored.document().project.name.as_str(),
+            next
+        ],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO history (revision, provenance, changes, previous, state_digest)
+         VALUES (?1, ?2, NULL, ?3, ?4)",
+        rusqlite::params![
+            next,
+            provenance.to_string(),
+            restored.previous_versions(&before),
+            sha256(restored.to_state_json().as_bytes()),
+        ],
+    )
+    .unwrap();
+    env.reopen();
+}
+
+/// A project with a generated artifact `g.txt` written twice, a user-owned
+/// artifact `u.txt`, a generated artifact `docs/new.txt`, and a requirement.
+struct Scenario {
+    env: Env,
+    generated: ArtifactId,
+    user: ArtifactId,
+    added: ArtifactId,
+}
+
+fn scenario() -> Scenario {
+    let mut env = Env::new(); // 1
+    let generated = env.add("g.txt", "generated"); // 2
+    env.write(&generator(), generated, b"one", WriteMode::Create)
+        .unwrap(); // 3
+    let user = env.add("u.txt", "user"); // 4
+    env.create(user, b"mine").unwrap(); // 5
+    let replace = WriteMode::Replace {
+        expected: digest(b"one"),
+    };
+    env.write(&generator(), generated, b"two", replace).unwrap(); // 6
+    let added = env.add("docs/new.txt", "generated"); // 7
+    env.write(&generator(), added, b"new", WriteMode::Create)
+        .unwrap(); // 8
+    apply(
+        &mut env,
+        r#"{"inputs": [], "operations": [
+        {"op": "set_project_info", "name": "Renamed", "description": null},
+        {"op": "add_requirement", "kind": "functional", "priority": "must",
+         "title": "Measure", "statement": "Measure it.",
+         "origin": {"type": "user", "quote": "Measure."}, "acceptance": []}]}"#,
+    ); // 9
+    let replace = WriteMode::Replace {
+        expected: digest(b"mine"),
+    };
+    env.write(&Source::user_edit(), user, b"edited", replace)
+        .unwrap(); // 10
+    assert_eq!(env.history_len(), 10);
+    Scenario {
+        env,
+        generated,
+        user,
+        added,
+    }
+}
+
+#[test]
+fn a_rollback_plan_lists_record_and_file_changes() {
+    let Scenario {
+        mut env,
+        generated,
+        user,
+        added,
+    } = scenario();
+    let requirement = env.project().project().document().requirements[0].id;
+    let plan = planned(&mut env, 3);
+
+    let entries = env.project().history().unwrap();
+    assert_eq!(plan.current_revision, 10);
+    assert_eq!(plan.current_digest, entries[9].state_digest);
+    assert_eq!(plan.target.revision, 3);
+    assert_eq!(plan.target.provenance, entries[2].provenance);
+    assert_eq!(plan.target.state_digest, entries[2].state_digest);
+    assert_eq!(plan.irreversible_actions, IrreversibleActions::NotRecorded);
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+
+    assert_eq!(plan.records.parts, ["project"]);
+    assert_eq!(plan.records.changed, [generated.to_string()]);
+    assert_eq!(
+        plan.records.removed,
+        ids(&[added.to_string(), requirement.to_string()])
+    );
+    assert!(plan.records.returning.is_empty());
+    // The user-owned artifact did not exist yet, and is kept.
+    assert_eq!(
+        plan.kept,
+        [KeptArtifact {
+            artifact: user,
+            target: KeptTarget::Absent
+        }]
+    );
+
+    // Files, ordered by path. The user-owned file is not touched.
+    let paths: Vec<&str> = plan.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["docs/new.txt", "g.txt"]);
+    assert_eq!(
+        file(&plan, "g.txt"),
+        (
+            FileAction::Replace {
+                recorded: digest(b"two"),
+                content: digest(b"one")
+            },
+            found(b"two")
+        )
+    );
+    assert_eq!(
+        file(&plan, "docs/new.txt"),
+        (
+            FileAction::Remove {
+                recorded: digest(b"new")
+            },
+            found(b"new")
+        )
+    );
+
+    // Before the generated file was written, it did not exist; the
+    // user-owned artifact existed with other content.
+    let plan = planned(&mut env, 2);
+    assert_eq!(
+        file(&plan, "g.txt").0,
+        FileAction::Remove {
+            recorded: digest(b"two")
+        }
+    );
+    let plan = planned(&mut env, 5);
+    assert_eq!(plan.kept[0].target, KeptTarget::Different);
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    // Unchanged files are listed as unchanged.
+    let plan = planned(&mut env, 8);
+    assert!(plan.records.changed.is_empty());
+    assert_eq!(plan.records.removed, [requirement.to_string()]);
+    assert!(
+        plan.files.iter().all(|f| f.action == FileAction::Unchanged),
+        "{:?}",
+        plan.files
+    );
+}
+
+#[test]
+fn removed_records_and_files_return_in_a_plan() {
+    let Scenario {
+        mut env,
+        generated,
+        user,
+        added,
+    } = scenario();
+    let requirement = env.project().project().document().requirements[0].id;
+    // A saved rollback to revision 2 removed the requirement and
+    // `docs/new.txt` and cleared the content of `g.txt`, but left the files.
+    save_restore(&mut env, 2);
+    assert!(env.project().project().document().requirements.is_empty());
+
+    let plan = planned(&mut env, 10);
+    assert_eq!(plan.records.changed, [generated.to_string()]);
+    assert_eq!(
+        plan.records.returning,
+        ids(&[added.to_string(), requirement.to_string()])
+    );
+    assert!(plan.records.removed.is_empty());
+    assert_eq!(
+        plan.kept,
+        [KeptArtifact {
+            artifact: user,
+            target: KeptTarget::Same
+        }]
+    );
+    let create = |bytes: &[u8]| FileAction::Create {
+        content: digest(bytes),
+    };
+    assert_eq!(file(&plan, "g.txt"), (create(b"two"), found(b"two")));
+    assert_eq!(file(&plan, "docs/new.txt"), (create(b"new"), found(b"new")));
+    // The files are still there, without recorded content: they are not
+    // overwritten.
+    let mut blockers = plan.blockers.clone();
+    blockers.sort_by_key(|b| format!("{b:?}"));
+    assert_eq!(
+        blockers,
+        [
+            RollbackBlocker::Unrecorded {
+                path: path("docs/new.txt"),
+                found: digest(b"new")
+            },
+            RollbackBlocker::Unrecorded {
+                path: path("g.txt"),
+                found: digest(b"two")
+            },
+        ]
+    );
+
+    // Without them, the files can be created from retained content.
+    fs::remove_file(env.files().join("g.txt")).unwrap();
+    fs::remove_file(env.files().join("docs/new.txt")).unwrap();
+    let plan = planned(&mut env, 10);
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    assert_eq!(file(&plan, "g.txt"), (create(b"two"), FoundFile::Absent));
+    assert_eq!(
+        file(&plan, "docs/new.txt"),
+        (create(b"new"), FoundFile::Absent)
+    );
+}
+
+#[test]
+fn external_file_changes_block_the_files_a_rollback_changes() {
+    let Scenario { mut env, .. } = scenario();
+    let g = env.files().join("g.txt");
+    let recorded = digest(b"two");
+
+    fs::write(&g, b"external").unwrap();
+    let plan = planned(&mut env, 3);
+    assert_eq!(file(&plan, "g.txt").1, found(b"external"));
+    assert_eq!(
+        plan.blockers,
+        [RollbackBlocker::ExternallyModified {
+            path: path("g.txt"),
+            recorded: recorded.clone(),
+            found: digest(b"external")
+        }]
+    );
+
+    fs::remove_file(&g).unwrap();
+    let plan = planned(&mut env, 3);
+    assert_eq!(file(&plan, "g.txt").1, FoundFile::Absent);
+    assert_eq!(
+        plan.blockers,
+        [RollbackBlocker::Missing {
+            path: path("g.txt"),
+            recorded: recorded.clone()
+        }]
+    );
+
+    symlink(env.files().join("u.txt"), &g).unwrap();
+    let plan = planned(&mut env, 3);
+    assert!(
+        matches!(&file(&plan, "g.txt").1, FoundFile::Unreadable(reason) if reason.contains("symbolic link")),
+        "{:?}",
+        plan.files
+    );
+    assert!(
+        matches!(&plan.blockers[..], [RollbackBlocker::Unreadable { path, .. }] if path.as_str() == "g.txt"),
+        "{:?}",
+        plan.blockers
+    );
+    fs::remove_file(&g).unwrap();
+    fs::write(&g, b"two").unwrap();
+
+    // A changed file that the rollback does not change is reported, but
+    // does not block it. A changed user-owned file never blocks.
+    fs::write(env.files().join("docs/new.txt"), b"external").unwrap();
+    fs::write(env.files().join("u.txt"), b"external").unwrap();
+    let plan = planned(&mut env, 8);
+    assert_eq!(
+        file(&plan, "docs/new.txt"),
+        (FileAction::Unchanged, found(b"external"))
+    );
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+}
+
+#[test]
+fn content_that_is_not_retained_or_damaged_blocks_the_rollback() {
+    let mut env = Env::new();
+    let artifact = env.add("old.txt", "generated"); // 2
+    // Recorded without retained content, as before content was retained.
+    apply(
+        &mut env,
+        &format!(
+            r#"{{"inputs": [], "operations": [{{"op": "record_artifact_content",
+            "artifact": {{"id": "{artifact}"}}, "digest": "{}", "size_bytes": 3}}]}}"#,
+            sha256(b"old")
+        ),
+    ); // 3
+    fs::create_dir_all(env.files()).unwrap();
+    fs::write(env.files().join("old.txt"), b"old").unwrap();
+    let replace = WriteMode::Replace {
+        expected: digest(b"old"),
+    };
+    env.write(&generator(), artifact, b"new", replace).unwrap(); // 4
+    let plan = planned(&mut env, 3);
+    assert_eq!(
+        file(&plan, "old.txt").0,
+        FileAction::Replace {
+            recorded: digest(b"new"),
+            content: digest(b"old")
+        }
+    );
+    assert_eq!(
+        plan.blockers,
+        [RollbackBlocker::ContentNotRetained {
+            path: path("old.txt"),
+            content: digest(b"old")
+        }]
+    );
+
+    // Retained, but damaged.
+    let Scenario { mut env, .. } = scenario();
+    let raw = env.raw();
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    raw.execute(
+        "UPDATE content SET bytes = CAST('ONE' AS BLOB) WHERE digest = ?1",
+        [sha256(b"one")],
+    )
+    .unwrap();
+    let plan = planned(&mut env, 3);
+    assert!(
+        matches!(&plan.blockers[..], [RollbackBlocker::ContentDamaged { path, content, .. }]
+            if path.as_str() == "g.txt" && *content == digest(b"one")),
+        "{:?}",
+        plan.blockers
+    );
+}
+
+#[test]
+fn a_final_project_that_fails_the_checks_blocks_the_rollback() {
+    let mut env = Env::new(); // 1
+    env.add("Doc.txt", "generated"); // 2
+    save_restore(&mut env, 1); // 3
+    // A user-owned artifact with the same path, ignoring case, which the
+    // rollback would keep next to the returning generated one.
+    env.add("doc.txt", "user"); // 4
+    let plan = planned(&mut env, 2);
+    assert!(
+        matches!(&plan.blockers[..], [RollbackBlocker::Project(reason)] if reason.contains("same path")),
+        "{:?}",
+        plan.blockers
+    );
+    assert_eq!(plan.records, Default::default());
+    assert!(plan.files.is_empty());
+    // Rolling back to the current state changes nothing.
+    let plan = planned(&mut env, 4);
+    assert!(
+        matches!(&plan.blockers[..], [RollbackBlocker::Project(reason)] if reason.contains("already has")),
+        "{:?}",
+        plan.blockers
+    );
+}
+
+#[test]
+fn a_damaged_or_incomplete_history_is_reported() {
+    let Scenario { mut env, .. } = scenario();
+    let error = plan(&mut env, 11).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::Rebuild(RebuildError::UnknownRevision(11))
+        ),
+        "{error}"
+    );
+    let raw = env.raw();
+    raw.execute(
+        "UPDATE history SET state_digest = ?1 WHERE revision = 5",
+        [sha256(b"another state")],
+    )
+    .unwrap();
+    let error = plan(&mut env, 3).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::DigestMismatch(5))),
+        "{error}"
+    );
+    raw.execute("DELETE FROM history WHERE revision = 7", [])
+        .unwrap();
+    let error = plan(&mut env, 3).unwrap_err();
+    assert!(
+        matches!(error, StoreError::Rebuild(RebuildError::MissingEntry(7))),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_plan_is_stale_when_the_project_or_a_file_changes() {
+    let Scenario { mut env, .. } = scenario();
+    let approved = planned(&mut env, 3);
+    assert_eq!(planned(&mut env, 3), approved);
+
+    // A changed file precondition.
+    let g = env.files().join("g.txt");
+    fs::write(&g, b"external").unwrap();
+    assert_ne!(planned(&mut env, 3), approved);
+    fs::write(&g, b"two").unwrap();
+    assert_eq!(planned(&mut env, 3), approved);
+
+    // Saved by another connection: this one is stale.
+    let mut other = env.store().open(env.id()).unwrap();
+    let changes = ChangeSet::from_json(
+        br#"{"inputs": [], "operations": [{"op": "set_project_info", "name": "Other", "description": null}]}"#,
+    )
+    .unwrap();
+    other
+        .apply(&Source::user_edit(), &changes, &mut env.clock, &mut env.ids)
+        .unwrap();
+    other.close().unwrap();
+    let error = plan(&mut env, 3).unwrap_err();
+    assert!(matches!(error, StoreError::Conflict), "{error}");
+    // After reopening, the plan names the new current state.
+    env.reopen();
+    let plan = planned(&mut env, 3);
+    assert_eq!(plan.current_revision, 11);
+    assert_ne!(plan.current_digest, approved.current_digest);
+    assert_ne!(plan, approved);
 }

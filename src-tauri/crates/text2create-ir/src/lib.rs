@@ -47,7 +47,7 @@ pub mod source;
 pub mod strict;
 mod write;
 
-pub use history::StateError;
+pub use history::{RecordChanges, StateError};
 pub use invariants::{InvariantError, Rule};
 pub use migrate::{
     DOMAIN_MIGRATION_PREFIX, FORMAT_MIGRATION_COMPONENT, MigrateError, Migrated, MigrationStep,
@@ -55,5 +55,7 @@ pub use migrate::{
 };
 pub use path::FieldPath;
 pub use project::{LoadError, Project};
-pub use restore::{PreviousRevisions, RestoreError, RevisedRecord};
+pub use restore::{
+    KeptArtifact, KeptTarget, PreviousRevisions, RestoreError, RestorePreview, RevisedRecord,
+};
 pub use write::{Applied, WriteEnv, WriteError, WriteErrorKind};
