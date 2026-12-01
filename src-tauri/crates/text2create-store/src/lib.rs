@@ -27,6 +27,7 @@
 
 mod artifacts;
 mod content;
+mod rebuild;
 mod schema;
 
 pub use artifacts::{
@@ -34,6 +35,7 @@ pub use artifacts::{
     STAGING_DIRECTORY, WriteMode,
 };
 pub use content::MAX_RETAINED_CONTENT;
+pub use rebuild::{RebuildError, RebuiltState};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
 use content::Retain;
@@ -100,6 +102,9 @@ pub enum StoreError {
     Artifact(#[from] ArtifactError),
     #[error("the project was saved by another connection since it was opened; reopen it")]
     Conflict,
+    /// The state of a history entry could not be rebuilt.
+    #[error(transparent)]
+    Rebuild(#[from] RebuildError),
     /// Content to retain does not have the digest or size it is recorded
     /// with. Nothing was saved.
     #[error("the content does not match its recorded digest `{}` or size", .0.as_str())]
