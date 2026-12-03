@@ -4,7 +4,7 @@
 //! and file restoration are later steps of #14.
 
 use crate::artifacts::inspect_path;
-use crate::rebuild::RebuiltState;
+use crate::rebuild::{RebuiltState, last_migration};
 use crate::{OpenProject, StoreError};
 use std::collections::BTreeMap;
 use text2create_ir::ids::ArtifactId;
@@ -138,8 +138,13 @@ impl OpenProject {
             .expect("a rebuilt state has entries")
             .state_digest
             .clone();
+        // Entries before the last migration record previous versions in the
+        // format and domain versions of their time. They are not read: every
+        // record of a state after the migration already has a revision at
+        // least as high as any it had before it.
+        let since = last_migration(&self.project, &entries).unwrap_or(0);
         let mut previous = PreviousRevisions::new();
-        for entry in &entries {
+        for entry in &entries[since..] {
             previous
                 .record_previous_versions(entry.previous.as_bytes())
                 .map_err(|e| {

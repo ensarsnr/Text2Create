@@ -17,8 +17,8 @@ use text2create_ir::scalar::Timestamp;
 use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_ir::{LoadError, MigrateError};
 use text2create_store::{
-    BACKUPS_DIRECTORY, DATABASE_FILE, MigrationPlan, MigrationReport, ProjectStore, RebuildError,
-    StoreError,
+    BACKUPS_DIRECTORY, DATABASE_FILE, MigrationPlan, MigrationReport, OpenProject, ProjectStore,
+    RebuildError, StoreError,
 };
 
 /// Plans a migration and runs it as if the user approved the plan.
@@ -104,12 +104,23 @@ struct ProbeV2 {
 }
 impl EntityPayload for ProbeV2 {}
 
+/// `sensor.probe` in version 3: `active_low` was added.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeV3 {
+    gpio: u32,
+    active_low: bool,
+}
+impl EntityPayload for ProbeV3 {}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Sensor {
     V1,
     V2,
     /// Version 2 with a migration that fails.
     V2Failing,
+    /// Version 3, which migrates version 1 in two steps.
+    V3,
 }
 
 impl DomainCodec for Sensor {
@@ -117,7 +128,11 @@ impl DomainCodec for Sensor {
         "sensor"
     }
     fn version(&self) -> u32 {
-        if *self == Sensor::V1 { 1 } else { 2 }
+        match self {
+            Sensor::V1 => 1,
+            Sensor::V2 | Sensor::V2Failing => 2,
+            Sensor::V3 => 3,
+        }
     }
     fn entity_kinds(&self) -> &'static [&'static str] {
         &["probe"]
@@ -125,6 +140,7 @@ impl DomainCodec for Sensor {
     fn normalize_entity(&self, kind: &str, data: &Value) -> Result<NormalizedPayload, DomainError> {
         match (kind, self) {
             ("probe", Sensor::V1) => normalize_typed::<ProbeV1>(data),
+            ("probe", Sensor::V3) => normalize_typed::<ProbeV3>(data),
             ("probe", _) => normalize_typed::<ProbeV2>(data),
             (other, _) => Err(DomainError::UnknownKind(other.to_owned())),
         }
@@ -135,13 +151,19 @@ impl DomainCodec for Sensor {
         from: u32,
         mut data: Value,
     ) -> Result<Value, DomainError> {
-        if *self != Sensor::V2 || from != 1 {
-            return Err(DomainError::invalid("migration failed on purpose"));
+        match (self, from) {
+            (Sensor::V2 | Sensor::V3, 1) => {
+                let pin = data.as_object_mut().and_then(|o| o.remove("pin"));
+                let pin = pin.ok_or(DomainError::invalid("missing pin"))?;
+                data["gpio"] = pin;
+                Ok(data)
+            }
+            (Sensor::V3, 2) => {
+                data["active_low"] = Value::Bool(false);
+                Ok(data)
+            }
+            _ => Err(DomainError::invalid("migration failed on purpose")),
         }
-        let pin = data.as_object_mut().and_then(|o| o.remove("pin"));
-        let pin = pin.ok_or(DomainError::invalid("missing pin"))?;
-        data["gpio"] = pin;
-        Ok(data)
     }
 }
 
@@ -216,6 +238,48 @@ fn stored(path: &Path) -> (String, i64) {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap()
+}
+
+/// The history entries of a database: revision, provenance, change set,
+/// previous versions, and state digest.
+type HistoryRow = (i64, String, Option<String>, String, String);
+
+fn history_rows(path: &Path) -> Vec<HistoryRow> {
+    let connection = Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare(
+            "SELECT revision, provenance, changes, previous, state_digest
+             FROM history ORDER BY revision",
+        )
+        .unwrap();
+    statement
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(bytes);
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// Renames the project with a change set.
+fn rename(project: &mut OpenProject, name: &str, env: &mut Env) {
+    let changes = ChangeSet::from_json(
+        format!(
+            r#"{{"inputs": [], "operations": [{{"op": "set_project_info", "name": "{name}", "description": null}}]}}"#
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    project
+        .apply(&Source::user_edit(), &changes, &mut env.clock, &mut env.ids)
+        .unwrap();
 }
 
 #[test]
@@ -305,6 +369,7 @@ fn a_failing_migration_changes_nothing_and_creates_no_backup() {
     let mut env = Env::new();
     let id = env.v1_project();
     let before = stored(&env.database(id));
+    let history = history_rows(&env.database(id));
     let store = env.store(Sensor::V2Failing);
     let error = store
         .migrate_approved(id, &mut env.clock, &mut env.ids)
@@ -314,6 +379,7 @@ fn a_failing_migration_changes_nothing_and_creates_no_backup() {
         "{error}"
     );
     assert_eq!(stored(&env.database(id)), before);
+    assert_eq!(history_rows(&env.database(id)), history);
     assert!(env.backups(id).is_empty());
     // The previous version still opens it.
     env.store(Sensor::V1).open(id).unwrap();
@@ -325,6 +391,7 @@ fn a_failing_save_keeps_the_project_and_the_backup() {
     let id = env.v1_project();
     let path = env.database(id);
     let before = stored(&path);
+    let history = history_rows(&path);
     Connection::open(&path)
         .unwrap()
         .execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON project_ir BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
@@ -335,6 +402,7 @@ fn a_failing_save_keeps_the_project_and_the_backup() {
         .unwrap_err();
     assert!(error.to_string().contains("injected failure"), "{error}");
     assert_eq!(stored(&path), before);
+    assert_eq!(history_rows(&path), history);
     let backups = env.backups(id);
     assert_eq!(backups.len(), 1);
     assert_eq!(stored(&backups[0]), before);
@@ -417,6 +485,7 @@ fn an_outdated_or_altered_plan_is_refused_without_changes() {
     let path = env.database(id);
     let store = env.store(Sensor::V2);
     let plan = store.plan_migration(id).unwrap();
+    let history = history_rows(&path);
 
     // A plan whose steps differ from the migration is not an approval of it.
     let altered = MigrationPlan {
@@ -441,6 +510,7 @@ fn an_outdated_or_altered_plan_is_refused_without_changes() {
         Err(StoreError::PlanOutdated)
     ));
     assert_eq!(stored(&path), changed);
+    assert_eq!(history_rows(&path), history);
     assert!(env.backups(id).is_empty());
 
     // A fresh plan works.
@@ -450,28 +520,101 @@ fn an_outdated_or_altered_plan_is_refused_without_changes() {
 }
 
 #[test]
-fn states_before_a_migration_cannot_be_rebuilt() {
+fn a_migration_records_one_history_entry() {
     let mut env = Env::new();
-    // Revisions 1 and 2 have history entries; the migration saves revision 3
-    // without one.
     let id = env.v1_project();
+    let path = env.database(id);
+    let before = history_rows(&path);
+    assert_eq!(before.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 2]);
+
+    // Version 3 migrates version 1 in two steps, saved as one entry.
+    let store = env.store(Sensor::V3);
+    let report = store
+        .migrate_approved(id, &mut env.clock, &mut env.ids)
+        .unwrap();
+    assert_eq!(report.steps.len(), 2);
+    let after = history_rows(&path);
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[..2], before[..]);
+    let (revision, provenance, changes, previous, digest) = &after[2];
+    assert_eq!(*revision, stored(&path).1);
+    // The provenance record of the last step, which the project record has.
+    let last = report.steps[1].provenance;
+    assert_eq!(*provenance, last.to_string());
+    assert_eq!(*changes, None);
+    assert_eq!(previous, "{}");
+
+    let project = store.open(id).unwrap();
+    let migrated = project.project();
+    assert_eq!(migrated.document().project.provenance.modified, last);
+    assert_eq!(
+        migrated.document().entities[0].data.as_value(),
+        &json!({"gpio": 4, "active_low": false})
+    );
+    assert_eq!(*digest, sha256(migrated.to_state_json().as_bytes()));
+    let entry = project.history().unwrap().pop().unwrap();
+    assert_eq!((entry.revision, entry.provenance), (3, last));
+    assert_eq!(entry.changes, None);
+    // The backup keeps the history from before the migration.
+    assert_eq!(history_rows(&report.backup), before);
+}
+
+#[test]
+fn a_failing_history_entry_saves_no_migration() {
+    let mut env = Env::new();
+    let id = env.v1_project();
+    let path = env.database(id);
+    let before = (stored(&path), history_rows(&path));
+    // The document is updated before the entry is added, so the failure
+    // must undo the update too.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER fail BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")
+        .unwrap();
+    let store = env.store(Sensor::V2);
+    let error = store
+        .migrate_approved(id, &mut env.clock, &mut env.ids)
+        .unwrap_err();
+    assert!(error.to_string().contains("injected failure"), "{error}");
+    assert_eq!((stored(&path), history_rows(&path)), before);
+    assert_eq!(env.backups(id).len(), 1);
+    assert!(matches!(store.open(id), Err(StoreError::NeedsMigration(_))));
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail;")
+        .unwrap();
+    store
+        .migrate_approved(id, &mut env.clock, &mut env.ids)
+        .unwrap();
+    let revisions: Vec<i64> = history_rows(&path).iter().map(|r| r.0).collect();
+    assert_eq!(revisions, [1, 2, 3]);
+}
+
+/// Whether `error` reports that `revision` is before the migration in
+/// history entry `migration`.
+fn is_boundary(error: &StoreError, revision: i64, migration: i64) -> bool {
+    matches!(
+        error,
+        StoreError::Rebuild(RebuildError::MigrationBoundary { revision: r, migration: m })
+            if (*r, *m) == (revision, migration)
+    ) && error.to_string().contains("before the migration")
+}
+
+#[test]
+fn states_after_a_migration_are_rebuilt_and_earlier_ones_are_refused() {
+    let mut env = Env::new();
+    // Revisions 1 and 2 are saved by a version 1 build, 3 by the migration.
+    let id = env.v1_project();
+    let path = env.database(id);
     let store = env.store(Sensor::V2);
     store
         .migrate_approved(id, &mut env.clock, &mut env.ids)
         .unwrap();
     let mut project = store.open(id).unwrap();
-    let mut states = Vec::new();
+    let mut states = vec![project.project().to_state_json()];
     for name in ["After", "Later"] {
-        let changes = ChangeSet::from_json(
-            format!(
-                r#"{{"inputs": [], "operations": [{{"op": "set_project_info", "name": "{name}", "description": null}}]}}"#
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        project
-            .apply(&Source::user_edit(), &changes, &mut env.clock, &mut env.ids)
-            .unwrap();
+        rename(&mut project, name, &mut env);
         states.push(project.project().to_state_json());
     }
     let revisions: Vec<i64> = project
@@ -480,20 +623,83 @@ fn states_before_a_migration_cannot_be_rebuilt() {
         .iter()
         .map(|e| e.revision)
         .collect();
-    assert_eq!(revisions, [1, 2, 4, 5]);
+    assert_eq!(revisions, [1, 2, 3, 4, 5]);
 
-    // After the migration, the history is complete.
-    assert_eq!(project.rebuild_state(4).unwrap().state, states[0]);
-    assert_eq!(project.rebuild_state(5).unwrap().state, states[1]);
-    // Before it, the gap is reported instead of skipped.
-    let before = stored(&env.database(id));
+    // The migration entry and every later one are rebuilt.
+    for (revision, state) in (3..).zip(&states) {
+        assert_eq!(project.rebuild_state(revision).unwrap().state, *state);
+    }
+    let plan = project.plan_rollback(3).unwrap();
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    assert_eq!(plan.target.state, states[0]);
+
+    // States before it are refused without undoing the migration, also when
+    // planning a rollback, and nothing changes.
+    let before = (stored(&path), history_rows(&path));
+    for target in [1, 2] {
+        let error = project.rebuild_state(target).unwrap_err();
+        assert!(is_boundary(&error, target, 3), "{error}");
+        let error = project.plan_rollback(target).unwrap_err();
+        assert!(is_boundary(&error, target, 3), "{error}");
+    }
+    assert_eq!((stored(&path), history_rows(&path)), before);
+
+    // A migration saved without an entry, as by builds that did not record
+    // one, is still reported as a gap.
+    Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM history WHERE revision = 3", [])
+        .unwrap();
     for target in [1, 2] {
         let error = project.rebuild_state(target).unwrap_err();
         assert!(
             matches!(error, StoreError::Rebuild(RebuildError::MissingEntry(3))),
             "{error}"
         );
-        assert!(error.to_string().contains("migration"), "{error}");
     }
-    assert_eq!(stored(&env.database(id)), before);
+    assert_eq!(project.rebuild_state(4).unwrap().state, states[1]);
+}
+
+#[test]
+fn the_last_migration_is_the_boundary_and_earlier_entries_are_not_read() {
+    let mut env = Env::new();
+    let id = env.v1_project();
+    let path = env.database(id);
+    // Migration to version 2 (revision 3), a change (4), migration to
+    // version 3 (5), and a change (6).
+    env.store(Sensor::V2)
+        .migrate_approved(id, &mut env.clock, &mut env.ids)
+        .unwrap();
+    let mut project = env.store(Sensor::V2).open(id).unwrap();
+    rename(&mut project, "Between", &mut env);
+    project.close().unwrap();
+    let store = env.store(Sensor::V3);
+    store
+        .migrate_approved(id, &mut env.clock, &mut env.ids)
+        .unwrap();
+    let mut project = store.open(id).unwrap();
+    let migrated = project.project().to_state_json();
+    rename(&mut project, "After", &mut env);
+    let revisions: Vec<i64> = history_rows(&path).iter().map(|r| r.0).collect();
+    assert_eq!(revisions, [1, 2, 3, 4, 5, 6]);
+
+    for target in 1..=4 {
+        let error = project.rebuild_state(target).unwrap_err();
+        assert!(is_boundary(&error, target, 5), "{error}");
+    }
+    // Previous versions recorded before the last migration are in the
+    // versions of their time and are never read, even if this build could
+    // not read them.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            r#"UPDATE history SET previous = '{"entities": {"not-an-id": {}}}' WHERE revision < 5"#,
+            [],
+        )
+        .unwrap();
+    assert_eq!(project.rebuild_state(5).unwrap().state, migrated);
+    let plan = project.plan_rollback(5).unwrap();
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    assert_eq!(plan.target.state, migrated);
+    assert_eq!(plan.records.parts, ["project"]);
 }
