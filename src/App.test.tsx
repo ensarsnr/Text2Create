@@ -269,7 +269,7 @@ describe("creating a project", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create project" }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe("The project could not be created. Project name: invalid text: too long");
-    expect(screen.getByRole("heading", { level: 1, name: "Text2Create" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "Your projects" })).toBeTruthy();
   });
 });
 
@@ -395,9 +395,9 @@ describe("project workspace", () => {
     for (const status of STATUSES) {
       const item = screen.getByRole("listitem", { name: `docs/${status}.md` });
       expect(item.querySelector(".status-label")?.textContent).toBe(expected[status]);
-      expect(item.querySelector(".status")?.classList.contains("warning")).toBe(
-        ["missing", "changed", "unrecorded", "unreadable"].includes(status),
-      );
+      const tone =
+        status === "unchanged" ? "ok" : status === "not_produced" ? "neutral" : "warning";
+      expect(item.querySelector(".status")?.className).toBe(`status ${tone}`);
       expect(within(item).getByText("Document")).toBeTruthy();
     }
     const unreadable = screen.getByRole("listitem", { name: "docs/unreadable.md" });

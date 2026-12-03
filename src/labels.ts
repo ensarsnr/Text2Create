@@ -115,40 +115,40 @@ export function artifactKindLabel(kind: string): string {
 export interface StatusText {
   label: string;
   description: string;
-  /** Whether the status needs the user's attention. */
-  warning: boolean;
+  /** `warning` if the status needs the user's attention. */
+  tone: "ok" | "neutral" | "warning";
 }
 
 export const ARTIFACT_STATUS: Record<ArtifactStatus, StatusText> = {
   unchanged: {
     label: "Up to date",
     description: "The file matches its recorded content.",
-    warning: false,
+    tone: "ok",
   },
   not_produced: {
     label: "Not created yet",
     description: "No content has been written for this file yet.",
-    warning: false,
+    tone: "neutral",
   },
   missing: {
     label: "Missing",
     description: "The file has recorded content but is not in the project folder.",
-    warning: true,
+    tone: "warning",
   },
   changed: {
     label: "Changed outside Text2Create",
     description: "The file was edited outside Text2Create and differs from its recorded content.",
-    warning: true,
+    tone: "warning",
   },
   unrecorded: {
     label: "Not recorded",
     description: "A file exists at this path, but Text2Create has not recorded any content for it.",
-    warning: true,
+    tone: "warning",
   },
   unreadable: {
     label: "Cannot be read",
     description: "The file could not be checked.",
-    warning: true,
+    tone: "warning",
   },
 };
 
@@ -156,7 +156,7 @@ export const ARTIFACT_STATUS: Record<ArtifactStatus, StatusText> = {
 export const UNKNOWN_STATUS: StatusText = {
   label: "Status unknown",
   description: "The state of this file was not checked.",
-  warning: false,
+  tone: "neutral",
 };
 
 export function artifactStatusText(status: string | undefined): StatusText {

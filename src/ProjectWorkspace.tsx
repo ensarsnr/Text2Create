@@ -9,6 +9,7 @@ import {
   type Requirement,
 } from "./api";
 import { DateText } from "./DateText";
+import { TopBar } from "./TopBar";
 import {
   OWNERSHIP,
   PRIORITY,
@@ -50,24 +51,34 @@ export function ProjectWorkspace({ project, onClosed }: Props) {
     }
   }
 
+  const requirementCount = document.requirements.length;
+  const fileCount = document.artifacts.length;
+
   return (
-    <main className="page">
-      <header className="workspace-header">
-        <div className="workspace-title">
-          <h1>{document.project.name}</h1>
-          {document.project.description ? (
-            <p className="description">{document.project.description}</p>
-          ) : (
-            <p className="muted">No description.</p>
-          )}
-          <p className="muted">
-            Last updated{" "}
-            <LastUpdate records={provenance} id={document.project.provenance.modified} />
-          </p>
-        </div>
+    <div className="app">
+      <TopBar>
         <button type="button" onClick={() => void close()} disabled={closing}>
           Close project
         </button>
+      </TopBar>
+      <main className="page">
+      <header className="panel project-header">
+        <h1>{document.project.name}</h1>
+        {document.project.description ? (
+          <p className="description">{document.project.description}</p>
+        ) : (
+          <p className="muted">No description.</p>
+        )}
+        <p className="meta muted small">
+          <span>
+            {requirementCount === 1 ? "1 requirement" : `${requirementCount} requirements`}
+          </span>
+          <span>{fileCount === 1 ? "1 file" : `${fileCount} files`}</span>
+          <span>
+            Last updated{" "}
+            <LastUpdate records={provenance} id={document.project.provenance.modified} />
+          </span>
+        </p>
       </header>
       {closeError && (
         <p role="alert" className="message error">
@@ -113,7 +124,8 @@ export function ProjectWorkspace({ project, onClosed }: Props) {
           </ul>
         )}
       </section>
-    </main>
+      </main>
+    </div>
   );
 }
 
@@ -149,7 +161,7 @@ function RequirementItem({
           </ul>
         </>
       )}
-      <p className="muted">
+      <p className="muted small">
         Last updated{" "}
         <LastUpdate records={provenance} id={requirement.provenance.modified} />
       </p>
@@ -178,16 +190,16 @@ function ArtifactItem({
   const status = artifactStatusText(check?.status);
   return (
     <li className="record" aria-label={artifact.path}>
-      <h3 className="mono">{artifact.path}</h3>
+      <h3 className="mono path">{artifact.path}</h3>
       <div className="tags">
         <span className="tag">{artifactKindLabel(artifact.kind)}</span>
         <span className="tag">{OWNERSHIP[artifact.ownership] ?? artifact.ownership}</span>
       </div>
-      <p className={status.warning ? "status warning" : "status"}>
-        <strong className="status-label">{status.label}</strong>
-        <span>{status.description}</span>
+      <p className={`status ${status.tone}`}>
+        <span className="status-label">{status.label}</span>
+        <span className="muted">{status.description}</span>
       </p>
-      <p className="muted">
+      <p className="muted small">
         Last updated <LastUpdate records={provenance} id={artifact.provenance.modified} />
       </p>
       <Details>
