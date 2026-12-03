@@ -2,19 +2,20 @@
 
 **Stage:** Early development — Application Foundation (Milestone 1)
 
-**Last updated:** 2026-11-30
+**Last updated:** 2026-12-03
 
 ## Summary
 
-The repository contains documentation, policies, repository tooling, and a minimal desktop application skeleton. The skeleton validates the technology direction only. No product features are implemented.
+The repository contains documentation, policies, repository tooling, and a minimal desktop application skeleton. The skeleton validates the technology direction. The first user-facing screens exist: users can create, open, browse, and close projects (#15). No AI, planning, or tool execution features are implemented.
 
 ## What Exists
 
 - A Tauri 2 desktop application skeleton for macOS (Apple Silicon) with a React + TypeScript frontend and a Rust core
-- One demo command (`greet`) that verifies frontend-to-Rust communication, with input validation and unit tests
+- One demo command (`greet`) that verifies frontend-to-Rust communication, with input validation and unit tests. The frontend no longer calls it and has no permission for it
+- A project start screen and workspace (#15): the start screen lists the stored projects with their last update, creates a project (required name, optional description, checked against the limits of the Rust core), and opens a project. The workspace shows the project name and description, its requirements, and its artifact files with their kind, last update (from their provenance records), and file status (up to date, not created yet, missing, changed outside Text2Create, not recorded, or cannot be read). Technical details such as identifiers, revisions, provenance records, and content hashes are hidden until the user opens them. Closing a project returns to the start screen, and projects stay listed after a restart. The frontend reads project data only through the project commands and has no file system access. Requirements and files cannot be added or edited in the interface yet
 - Separate Content Security Policies for production builds and development
-- Default-deny command permissions: the main window may only call the `greet` command; no core plugin permissions are granted
-- CI checks for the frontend (type-check, build, `npm audit`, registry signature verification) and the desktop app on macOS (formatting, Clippy, tests, release bundle build)
+- Default-deny command permissions: the main window may only call `create_project`, `list_projects`, `open_project`, and `close_project`; it cannot call `apply_project_changes` or `greet`, and no core plugin permissions are granted
+- CI checks for the frontend (type-check, component tests, build, `npm audit`, registry signature verification) and the desktop app on macOS (formatting, Clippy, tests, release bundle build)
 - A Project IR v1 library crate (`src-tauri/crates/text2create-ir`) without a Tauri dependency: data model, strict JSON loading, version checks, invariants, a domain codec interface, canonical serialization, committed fixtures, and a write path that applies typed change sets atomically and creates their provenance. CI verifies that it does not depend on Tauri.
 
 - Project documentation describing vision, scope, and the proposed architecture
@@ -30,11 +31,11 @@ The repository contains documentation, policies, repository tooling, and a minim
 | Area | Status |
 | --- | --- |
 | Product features | Not started |
-| Project IR | v1 specified ([Project IR](PROJECT_IR.md)); model, strict loading with error locations, invariants, canonical serialization, the write path (#43), and versioned migrations (#11; no format migrations are needed yet, and the application does not migrate projects until the approval flow #26 exists) implemented in the `text2create-ir` crate with tests; persistence (#12) and artifact file storage (#13) implemented in the `text2create-store` crate; persistence is exposed as Tauri commands, which the frontend does not use or have permission for yet. Opening a project reports artifact files changed outside Text2Create; no command writes artifact files yet |
+| Project IR | v1 specified ([Project IR](PROJECT_IR.md)); model, strict loading with error locations, invariants, canonical serialization, the write path (#43), and versioned migrations (#11; no format migrations are needed yet, and the application does not migrate projects until the approval flow #26 exists) implemented in the `text2create-ir` crate with tests; persistence (#12) and artifact file storage (#13) implemented in the `text2create-store` crate; persistence is exposed as Tauri commands; the frontend may create, list, open, and close projects (#15), but not apply changes. Opening a project reports artifact files changed outside Text2Create; no command writes artifact files yet |
 | Local database (SQLite) | One database per project for the Project IR ([ADR-0015](DECISIONS.md#adr-0015-sqlite-library-schema-migrations-and-project-layout)), its change history, and retained artifact content ([ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback)); no task history or settings yet |
 | AI provider integrations | Not started |
 | Engineering tool integrations (KiCad, ngspice, Arduino CLI, ESP-IDF) | Not started; candidates only |
-| Frontend tests | None |
+| Frontend tests | Component tests with Vitest and React Testing Library for the start screen and the project workspace ([ADR-0019](DECISIONS.md#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library)); no end-to-end tests of the desktop app |
 | Releases, code signing, notarization | None |
 | Application icons | Tauri template placeholders |
 

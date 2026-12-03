@@ -4,7 +4,7 @@ This guide explains how to set up, build, run, and check Text2Create locally.
 
 ## Current State
 
-The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core with one demo command (`greet`) that verifies frontend-to-Rust communication. No product features are implemented. See [Project Status](PROJECT_STATUS.md).
+The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). No AI, planning, or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
 
 ## Repository Layout
 
@@ -94,6 +94,7 @@ CI runs these checks on every pull request and on pushes to `main`.
 ```sh
 # Frontend
 npm run typecheck
+npm test
 npm run build
 npm audit signatures
 npm audit --audit-level=high
