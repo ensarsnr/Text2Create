@@ -18,9 +18,11 @@
 //! only after the user approved a [`MigrationPlan`] and [`ProjectStore::migrate`]
 //! has backed it up and migrated it with [`Project::migrate`]. Artifact files
 //! are written by [`OpenProject::write_artifact`], which records their content
-//! through the same write path. Every save of a creation or a change set also
-//! adds an entry to the project history in the same transaction
-//! ([`OpenProject::history`], ADR-0018). This crate adds no other way to
+//! through the same write path. Every save of a creation, a change set, or a
+//! migration also adds an entry to the project history in the same
+//! transaction ([`OpenProject::history`], ADR-0018). A migration is a history
+//! boundary: earlier states cannot be rebuilt across it
+//! ([`RebuildError::MigrationBoundary`]). This crate adds no other way to
 //! change a project, and it has no Tauri dependency.
 
 #![forbid(unsafe_code)]
@@ -177,10 +179,12 @@ pub struct HistoryEntry {
     /// The provenance record of the change.
     pub provenance: ProvenanceId,
     /// The change set, with its operations in their original order. `None`
-    /// for the creation of the project.
+    /// for the creation of the project and for a migration.
     pub changes: Option<ChangeSet>,
     /// The previous versions of what the change modified, as a JSON object
-    /// (see [`Project::previous_versions`]); `{}` for the creation. Reading
+    /// (see [`Project::previous_versions`]); `{}` for the creation and for a
+    /// migration, whose previous state is in the format and domain versions
+    /// before it and is kept only in the backup taken before it. Reading
     /// fails with [`StoreError::Corrupt`] if it is not a JSON object.
     pub previous: String,
     /// The SHA-256 digest of the resulting state ([`Project::to_state_json`]).
@@ -312,8 +316,12 @@ impl ProjectStore {
     /// nothing and creates no backup. Then the database is copied with SQLite
     /// `VACUUM INTO`, which includes committed data that is still in the WAL
     /// file, the copy is verified and moved into `backups/`, and only then is
-    /// the migrated document saved in one transaction. If the save fails, the
-    /// project is unchanged and the backup is kept.
+    /// the migrated document saved in one transaction, together with one
+    /// history entry for the whole migration (ADR-0018). The entry records the
+    /// provenance record of the last step, no change set, no previous
+    /// versions, and the digest of the migrated state. If the save fails, the
+    /// project is unchanged, no history entry is added, and the backup is
+    /// kept.
     pub fn migrate(
         &self,
         plan: &MigrationPlan,
@@ -364,6 +372,18 @@ impl ProjectStore {
         if changed != 1 {
             return Err(StoreError::Conflict);
         }
+        // The state before the migration is in the format and domain versions
+        // of its time, which this build does not read as a state, so the entry
+        // records no previous versions; the backup holds that state. Earlier
+        // states are not rebuilt across this entry (`rebuild`).
+        record_history(
+            &transaction,
+            row.revision + 1,
+            last,
+            None,
+            "{}",
+            &migrated.project,
+        )?;
         transaction.commit()?;
         connection
             .close()
@@ -467,7 +487,8 @@ impl OpenProject {
     }
 
     /// The history of the project, oldest entry first (ADR-0018). Saves made
-    /// before the history existed have no entries.
+    /// before the history existed, and migrations saved by builds that did
+    /// not record them, have no entries.
     pub fn history(&self) -> Result<Vec<HistoryEntry>, StoreError> {
         let mut statement = self.connection.prepare(
             // `previous` must be a JSON object (RFC 8259), checked with the

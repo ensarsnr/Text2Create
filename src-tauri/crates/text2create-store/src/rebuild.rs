@@ -5,11 +5,18 @@
 //! recorded ([`Project::state_before`]). The current state and every rebuilt
 //! state must match the digest of its entry, and the rebuilt state must pass
 //! the complete loading checks. Nothing is changed: rebuilding only reads.
+//!
+//! A migration is a boundary. Its entry records no previous versions, because
+//! the state before it is in the format and domain versions of its time, so
+//! the state after a migration entry can be rebuilt, but no state before it.
+//! Previous versions recorded before a migration are never read as states of
+//! the current versions.
 
 use crate::artifacts::digest_bytes;
 use crate::{HistoryEntry, OpenProject, StoreError};
 use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::ProvenanceId;
+use text2create_ir::model::Activity;
 use text2create_ir::scalar::Digest;
 use text2create_ir::{LoadError, Project, StateError};
 
@@ -19,12 +26,21 @@ pub enum RebuildError {
     #[error("history entry {0} does not exist")]
     UnknownRevision(i64),
     /// The project was saved without a history entry after the selected
-    /// entry, for example by a migration, which records none yet. States
-    /// before such a save cannot be rebuilt.
+    /// entry, for example by a migration of a build that did not record
+    /// migrations in the history. States before such a save cannot be
+    /// rebuilt.
     #[error(
         "there is no history entry for revision {0}, for example because a migration saved it; earlier states cannot be rebuilt"
     )]
     MissingEntry(i64),
+    /// The selected entry is before a migration. Its state is in the format
+    /// and domain versions before the migration and cannot be rebuilt with
+    /// the current ones; the backup taken before the migration holds the
+    /// state before it. `migration` is the last migration entry.
+    #[error(
+        "history entry {revision} is before the migration in history entry {migration}; states before a migration cannot be rebuilt, and the backup taken before the migration holds the earlier state"
+    )]
+    MigrationBoundary { revision: i64, migration: i64 },
     /// The current project does not have the state its last history entry
     /// records.
     #[error("the current project does not match history entry {0}")]
@@ -115,6 +131,13 @@ fn rebuild(
         .iter()
         .position(|e| e.revision == revision)
         .ok_or(RebuildError::UnknownRevision(revision))?;
+    // A migration entry is never undone, so no later entry may be one.
+    if let Some(migration) = last_migration(current, &entries[start + 1..]) {
+        return Err(RebuildError::MigrationBoundary {
+            revision,
+            migration: entries[start + 1 + migration].revision,
+        });
+    }
     // Every save from the selected entry to the current state has an entry.
     let chain = &entries[start..];
     for (expected, entry) in (revision..).zip(chain) {
@@ -153,5 +176,17 @@ fn rebuild(
         provenance: target.provenance,
         state,
         state_digest: target.state_digest.clone(),
+    })
+}
+
+/// The position in `entries` of the last entry that records a migration.
+/// Only [`Project::migrate`] creates provenance records with a migration
+/// activity, and provenance records are never removed, so `current` holds
+/// the record of every migration entry.
+pub(crate) fn last_migration(current: &Project, entries: &[HistoryEntry]) -> Option<usize> {
+    entries.iter().rposition(|entry| {
+        current.document().provenance.iter().any(|record| {
+            record.id == entry.provenance && matches!(record.activity, Activity::Migration { .. })
+        })
     })
 }
