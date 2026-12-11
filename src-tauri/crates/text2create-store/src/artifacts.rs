@@ -43,6 +43,10 @@
 //! automatically. A crash after step 2 leaves new content that is not
 //! recorded; [`OpenProject::check_artifacts`] reports it as changed, and
 //! writing the same content again records it without rewriting the file.
+//!
+//! A rollback changes several files with the same steps ([`place_files`]),
+//! and also removes files by moving them to `.staging/`. Its journal makes an
+//! interruption recoverable (see [`crate::rollback`]).
 
 use crate::content::Retain;
 use crate::{OpenProject, StoreError};
@@ -237,7 +241,9 @@ impl OpenProject {
                 }
                 .into());
             }
-            (WriteMode::Create, None) => dirs.create(&artifact, &parent, name, write.bytes)?,
+            (WriteMode::Create, None) => {
+                dirs.create(artifact.id, path, &parent, name, write.bytes)?
+            }
             (WriteMode::Replace { .. }, None) => {
                 return Err(ArtifactError::Missing {
                     path: files_path(path),
@@ -252,9 +258,15 @@ impl OpenProject {
                 }
                 .into());
             }
-            (WriteMode::Replace { expected }, Some(file)) => {
-                dirs.replace(&artifact, &parent, name, write.bytes, expected, &file.stat)?
-            }
+            (WriteMode::Replace { expected }, Some(file)) => dirs.replace(
+                artifact.id,
+                path,
+                &parent,
+                name,
+                write.bytes,
+                expected,
+                &file.stat,
+            )?,
         };
 
         // Make both changed directories durable before the content is
@@ -273,7 +285,13 @@ impl OpenProject {
                     size_bytes,
                     bytes: write.bytes,
                 };
-                self.commit(next, Some(&changes), applied.provenance, Some(retain))
+                self.commit(
+                    next,
+                    Some(&changes),
+                    applied.provenance,
+                    Some(retain),
+                    false,
+                )
             });
         match saved {
             Ok(()) => {
@@ -395,12 +413,14 @@ enum Placed {
     Created { stat: Stat },
     /// The file was exchanged; the previous content is at `.staging/<staged>`.
     Replaced { staged: String },
+    /// The file was moved to `.staging/<staged>`.
+    Removed { staged: String },
 }
 
 impl Placed {
     /// Removes the previous content after the record was saved.
     fn finish(self, dirs: &ProjectDirs) {
-        if let Placed::Replaced { staged } = self {
+        if let Placed::Replaced { staged } | Placed::Removed { staged } = self {
             // A leftover previous file is harmless; see the module documentation.
             let _ = rustix::fs::unlinkat(&dirs.staging, staged.as_str(), AtFlags::empty());
             let _ = sync_dir(&dirs.staging, Dir::Staging);
@@ -427,6 +447,16 @@ impl Placed {
                     RenameFlags::EXCHANGE,
                 )?;
                 rustix::fs::unlinkat(&dirs.staging, staged.as_str(), AtFlags::empty())?;
+                sync_dir(&dirs.staging, Dir::Staging)?;
+            }
+            Placed::Removed { staged } => {
+                rustix::fs::renameat_with(
+                    &dirs.staging,
+                    staged.as_str(),
+                    parent,
+                    name,
+                    RenameFlags::NOREPLACE,
+                )?;
                 sync_dir(&dirs.staging, Dir::Staging)?;
             }
         }
@@ -472,13 +502,14 @@ impl ProjectDirs {
     /// Creates the file `name` in `parent` with `bytes`; fails if it exists.
     fn create(
         &self,
-        artifact: &Artifact,
+        artifact: ArtifactId,
+        artifact_path: &str,
         parent: &File,
         name: &str,
         bytes: &[u8],
     ) -> Result<Placed, ArtifactError> {
-        let path = files_path(artifact.path.as_str());
-        let (staged, file) = self.stage(artifact.id, bytes, None)?;
+        let path = files_path(artifact_path);
+        let (staged, file) = self.stage(artifact, bytes, None)?;
         let stat = rustix::fs::fstat(&file).map_err(|e| io_error(path.clone(), e.into()));
         drop(file);
         let moved = stat.and_then(|stat| {
@@ -506,19 +537,21 @@ impl ProjectDirs {
 
     /// Exchanges the file `name` in `parent` with new content, if the current
     /// file still has the content `expected`. Otherwise it is exchanged back.
+    #[allow(clippy::too_many_arguments)]
     fn replace(
         &self,
-        artifact: &Artifact,
+        artifact: ArtifactId,
+        artifact_path: &str,
         parent: &File,
         name: &str,
         bytes: &[u8],
         expected: &Digest,
         current: &Stat,
     ) -> Result<Placed, ArtifactError> {
-        let path = files_path(artifact.path.as_str());
+        let path = files_path(artifact_path);
         // Keep the permissions of the file, for example the executable bit.
         let mode = Mode::from_raw_mode(current.st_mode & 0o777);
-        let (staged, file) = self.stage(artifact.id, bytes, Some(mode))?;
+        let (staged, file) = self.stage(artifact, bytes, Some(mode))?;
         drop(file);
         let exchange = |from: &File, from_name: &str, to: &File, to_name: &str| {
             rustix::fs::renameat_with(from, from_name, to, to_name, RenameFlags::EXCHANGE)
@@ -530,12 +563,64 @@ impl ProjectDirs {
         }
         // The previous content is now staged. Confirm that it is the expected
         // content, which closes the window between checking and exchanging.
-        let previous = inspect(&self.staging, &staged, artifact.path.as_str());
+        let previous = inspect(&self.staging, &staged, artifact_path);
         match previous {
             Ok(Some(file)) if file.digest == *expected => Ok(Placed::Replaced { staged }),
             other => {
                 exchange(parent, name, &self.staging, &staged)?;
                 let _ = rustix::fs::unlinkat(&self.staging, staged.as_str(), AtFlags::empty());
+                Err(match other {
+                    Ok(Some(file)) => ArtifactError::ExternallyModified {
+                        path,
+                        recorded: expected.clone(),
+                        found: file.digest,
+                    },
+                    Ok(None) => ArtifactError::Missing { path },
+                    Err(error) => error,
+                })
+            }
+        }
+    }
+
+    /// Moves the file `name` in `parent` to `.staging/`, if it still has
+    /// the content `expected`. Otherwise it is moved back.
+    fn take(
+        &self,
+        artifact: ArtifactId,
+        artifact_path: &str,
+        parent: &File,
+        name: &str,
+        expected: &Digest,
+    ) -> Result<Placed, ArtifactError> {
+        let path = files_path(artifact_path);
+        let staged = loop {
+            let staged = staging_name(artifact);
+            match rustix::fs::renameat_with(
+                parent,
+                name,
+                &self.staging,
+                staged.as_str(),
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => break staged,
+                Err(Errno::EXIST) => continue,
+                Err(Errno::NOENT) => return Err(ArtifactError::Missing { path }),
+                Err(e) => return Err(fs_error(e, &path)),
+            }
+        };
+        // Confirm that the moved file is the expected content, which closes
+        // the window between checking and moving.
+        match inspect(&self.staging, &staged, artifact_path) {
+            Ok(Some(file)) if file.digest == *expected => Ok(Placed::Removed { staged }),
+            other => {
+                rustix::fs::renameat_with(
+                    &self.staging,
+                    staged.as_str(),
+                    parent,
+                    name,
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(|e| fs_error(e, &path))?;
                 Err(match other {
                     Ok(Some(file)) => ArtifactError::ExternallyModified {
                         path,
@@ -557,13 +642,8 @@ impl ProjectDirs {
         bytes: &[u8],
         mode: Option<Mode>,
     ) -> Result<(String, File), ArtifactError> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let (name, mut file) = loop {
-            let name = format!(
-                "{artifact}-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            );
+            let name = staging_name(artifact);
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
             match rustix::fs::openat(
                 &self.staging,
@@ -593,6 +673,201 @@ impl ProjectDirs {
             }
         }
     }
+}
+
+// ------------------------------------------------------- rollback file changes
+
+/// A change to the file at one artifact path, made by a rollback or by the
+/// recovery of an interrupted one (ADR-0018).
+pub(crate) struct FileChange<'a> {
+    pub artifact: ArtifactId,
+    pub path: &'a str,
+    /// The content the file must have, or `None` if it must not exist.
+    pub before: Option<&'a Digest>,
+    /// The new content, or `None` to remove the file.
+    pub after: Option<&'a [u8]>,
+}
+
+/// Files changed by [`place_files`], to finish or undo together.
+pub(crate) struct PlacedFiles {
+    dirs: ProjectDirs,
+    /// The directory that contains each file, its name, and how it changed.
+    placed: Vec<(File, String, Placed)>,
+}
+
+/// Why [`place_files`] failed, and whether the files it had already changed
+/// were put back.
+pub(crate) struct PlaceError {
+    pub error: StoreError,
+    pub undone: bool,
+}
+
+impl PlacedFiles {
+    /// Removes the previous contents and the removed files from `.staging/`
+    /// after the change was saved.
+    pub(crate) fn finish(self) {
+        for (_, _, placed) in self.placed {
+            placed.finish(&self.dirs);
+        }
+    }
+
+    /// Puts every file back as it was, newest change first. Every file is
+    /// tried; the first error is returned.
+    pub(crate) fn undo(self) -> io::Result<()> {
+        let mut result = Ok(());
+        for (parent, name, placed) in self.placed.into_iter().rev() {
+            let undone = placed.undo(&self.dirs, &parent, &name);
+            if result.is_ok() {
+                result = undone;
+            }
+        }
+        result
+    }
+}
+
+/// Changes the files of `changes`, in order, with the steps of
+/// [`OpenProject::write_artifact`]: new content is staged and moved into
+/// place, a replaced or removed file is moved to `.staging/`, and every file
+/// must have its `before` content when it is changed. Every changed
+/// directory is flushed to disk. On error, the files changed so far are put
+/// back.
+pub(crate) fn place_files(
+    directory: &Path,
+    changes: &[FileChange<'_>],
+) -> Result<PlacedFiles, PlaceError> {
+    let dirs = ProjectDirs::open(directory).map_err(|error| PlaceError {
+        error: error.into(),
+        undone: true,
+    })?;
+    let mut done = PlacedFiles {
+        dirs,
+        placed: Vec::new(),
+    };
+    for change in changes {
+        match place_file(&done.dirs, change) {
+            Ok(placed) => done.placed.push(placed),
+            Err(error) => {
+                let undone = done.undo().is_ok();
+                return Err(PlaceError {
+                    error: error.into(),
+                    undone,
+                });
+            }
+        }
+        #[cfg(test)]
+        if crash_hook::hit(done.placed.len()) {
+            // As if the process stopped here: nothing is put back.
+            return Err(PlaceError {
+                error: io::Error::other("simulated crash").into(),
+                undone: false,
+            });
+        }
+    }
+    if let Err(error) = sync_dir(&done.dirs.staging, Dir::Staging) {
+        let undone = done.undo().is_ok();
+        return Err(PlaceError {
+            error: io_error(STAGING_DIRECTORY.to_owned(), error).into(),
+            undone,
+        });
+    }
+    Ok(done)
+}
+
+fn place_file(
+    dirs: &ProjectDirs,
+    change: &FileChange<'_>,
+) -> Result<(File, String, Placed), ArtifactError> {
+    let path = change.path;
+    let (parent, name) = parent_of(&dirs.files, path, change.after.is_some())?;
+    let current = inspect(&parent, name, path)?;
+    let placed = match (change.before, change.after, current) {
+        (None, _, Some(_)) => {
+            return Err(ArtifactError::AlreadyExists {
+                path: files_path(path),
+            });
+        }
+        (Some(_), _, None) => {
+            return Err(ArtifactError::Missing {
+                path: files_path(path),
+            });
+        }
+        (Some(before), _, Some(file)) if file.digest != *before => {
+            return Err(ArtifactError::ExternallyModified {
+                path: files_path(path),
+                recorded: before.clone(),
+                found: file.digest,
+            });
+        }
+        (None, Some(bytes), None) => dirs.create(change.artifact, path, &parent, name, bytes)?,
+        (Some(before), Some(bytes), Some(file)) => dirs.replace(
+            change.artifact,
+            path,
+            &parent,
+            name,
+            bytes,
+            before,
+            &file.stat,
+        )?,
+        (Some(before), None, Some(_)) => dirs.take(change.artifact, path, &parent, name, before)?,
+        (None, None, None) => Placed::Unchanged,
+    };
+    if let Err(error) = sync_dir(&parent, Dir::Target) {
+        let _ = placed.undo(dirs, &parent, name);
+        return Err(io_error(files_path(path), error));
+    }
+    Ok((parent, name.to_owned(), placed))
+}
+
+/// The content of the file at artifact path `path`, or `None` if there is
+/// no file. At most `limit + 1` bytes are read, so a larger file is
+/// recognized by its length without reading it completely.
+pub(crate) fn read_path(
+    directory: &Path,
+    path: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, ArtifactError> {
+    let found = open_files(directory, false)
+        .and_then(|files| parent_of(&files, path, false))
+        .and_then(|(parent, name)| open_file(&parent, name, path));
+    let file = match found {
+        Ok(Some(file)) => file,
+        Ok(None) | Err(ArtifactError::Missing { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_error(files_path(path), e))?;
+    Ok(Some(bytes))
+}
+
+/// Stops [`place_files`] after a number of files, as if the process had
+/// stopped there. Per thread.
+#[cfg(test)]
+pub(crate) mod crash_hook {
+    use std::cell::Cell;
+
+    thread_local! {
+        static AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn set(after: Option<usize>) {
+        AFTER.with(|a| a.set(after));
+    }
+
+    pub fn hit(placed: usize) -> bool {
+        AFTER.with(|a| a.get() == Some(placed))
+    }
+}
+
+/// A new name for a file of `artifact` in `.staging/`.
+fn staging_name(artifact: ArtifactId) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{artifact}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn open_project(directory: &Path) -> Result<File, ArtifactError> {

@@ -43,7 +43,8 @@ pub use artifacts::{
 pub use content::MAX_RETAINED_CONTENT;
 pub use rebuild::{RebuildError, RebuiltState};
 pub use rollback::{
-    FileAction, FilePlan, FoundFile, IrreversibleActions, RollbackBlocker, RollbackPlan,
+    FileAction, FilePlan, FoundFile, InterruptedFile, InterruptedRollback, IrreversibleActions,
+    RollbackBlocker, RollbackPlan,
 };
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
@@ -132,10 +133,18 @@ pub enum StoreError {
     /// changed.
     #[error("the rollback cannot run: {}", blockers_text(.0))]
     RollbackBlocked(Vec<RollbackBlocker>),
-    /// The rollback would change artifact files, which this build cannot
-    /// restore yet (#14). Nothing was changed.
-    #[error("the rollback would change artifact files, which cannot be restored yet")]
-    RollbackChangesFiles,
+    /// A rollback that changes artifact files was interrupted before it was
+    /// saved ([`OpenProject::interrupted_rollback`]). The project cannot be
+    /// changed until [`OpenProject::recover_rollback`] has returned its files
+    /// to their recorded content.
+    #[error(
+        "a rollback was interrupted; its files must be returned to their recorded content before the project can be changed"
+    )]
+    RollbackInterrupted,
+    /// The files of an interrupted rollback cannot be returned to their
+    /// recorded content automatically. Nothing was changed.
+    #[error("the interrupted rollback cannot be recovered: {}", blockers_text(.0))]
+    RecoveryBlocked(Vec<RollbackBlocker>),
     /// The Project IR refused the restore. Nothing was changed.
     #[error("the rollback was refused: {0}")]
     Restore(#[source] RestoreError),
@@ -507,7 +516,7 @@ impl OpenProject {
         ids: &mut dyn IdGenerator,
     ) -> Result<Applied, StoreError> {
         let (next, applied) = self.prepare(source, changes, clock, ids)?;
-        self.commit(next, Some(changes), applied.provenance, None)?;
+        self.commit(next, Some(changes), applied.provenance, None, false)?;
         Ok(applied)
     }
 
@@ -565,6 +574,7 @@ impl OpenProject {
         clock: &mut dyn Clock,
         ids: &mut dyn IdGenerator,
     ) -> Result<(Project, Applied), StoreError> {
+        self.check_not_interrupted()?;
         let mut next = self.project.clone();
         let mut env = WriteEnv {
             registry: &self.registry,
@@ -579,13 +589,16 @@ impl OpenProject {
     /// `provenance`, together with its history entry and the content to
     /// retain, in one transaction and makes it the open project. `changes`
     /// is the change set of a change made with [`OpenProject::prepare`];
-    /// a rollback has none.
+    /// a rollback has none. A rollback that changed files passes
+    /// `ends_journal`, and its journal is deleted in the same transaction;
+    /// any other save is refused while a journal exists.
     pub(crate) fn commit(
         &mut self,
         next: Project,
         changes: Option<&ChangeSet>,
         provenance: ProvenanceId,
         retain: Option<Retain<'_>>,
+        ends_journal: bool,
     ) -> Result<(), StoreError> {
         if let Some(retain) = &retain {
             retain.check()?;
@@ -609,6 +622,11 @@ impl OpenProject {
         if changed != 1 {
             // Dropping the transaction rolls it back.
             return Err(StoreError::Conflict);
+        }
+        if ends_journal {
+            transaction.execute("DELETE FROM rollback_journal", [])?;
+        } else if journal_exists(&transaction)? {
+            return Err(StoreError::RollbackInterrupted);
         }
         record_history(
             &transaction,
@@ -770,6 +788,15 @@ fn open_existing(path: &Path) -> Result<Connection, StoreError> {
     };
     schema::configure(&connection)?;
     Ok(connection)
+}
+
+/// Whether the journal of an interrupted rollback exists.
+pub(crate) fn journal_exists(connection: &Connection) -> Result<bool, StoreError> {
+    Ok(
+        connection.query_row("SELECT EXISTS (SELECT 1 FROM rollback_journal)", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// Adds the history entry of a save, inside the caller's transaction.
