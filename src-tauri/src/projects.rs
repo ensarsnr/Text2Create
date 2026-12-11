@@ -8,13 +8,17 @@
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use text2create_ir::change::ChangeSet;
+use text2create_ir::KeptTarget;
+use text2create_ir::change::{ChangeSet, Operation};
 use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::ProjectId;
-use text2create_ir::model::ProjectDocument;
-use text2create_ir::scalar::Text;
+use text2create_ir::model::{Activity, ProjectDocument, ProvenanceRecord};
+use text2create_ir::scalar::{Digest, Text};
 use text2create_ir::source::{Source, SystemClock, UuidV7Generator};
-use text2create_store::{ArtifactStatus, OpenProject, ProjectStore, StoreError};
+use text2create_store::{
+    ArtifactStatus, FileAction, FoundFile, OpenProject, ProjectStore, RebuildError, RollbackPlan,
+    StoreError,
+};
 
 /// Directory under the application data directory that holds the projects.
 pub const PROJECTS_DIRECTORY: &str = "projects";
@@ -24,9 +28,85 @@ pub const PROJECTS_DIRECTORY: &str = "projects";
 pub struct ProjectView {
     pub id: String,
     pub document: ProjectDocument,
-    /// The state of every artifact file, checked when the project is opened.
-    /// `None` for results of other operations, which do not check files.
+    /// The state of every artifact file, checked when the project is opened
+    /// and after a rollback or its recovery. `None` for results of other
+    /// operations, which do not check files.
     pub artifacts: Option<Vec<ArtifactCheckView>>,
+    /// The files of a rollback that was interrupted before it was saved.
+    /// While it is set, the project cannot be changed until the files are
+    /// returned to their recorded content (`recover_project_rollback`).
+    pub interrupted_rollback: Option<Vec<InterruptedFileView>>,
+}
+
+/// A file of an interrupted rollback.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct InterruptedFileView {
+    pub path: String,
+    /// The recorded content, or `None` if there was no file.
+    pub before: Option<String>,
+    /// The content the rollback gave it, or `None` if it removed it.
+    pub after: Option<String>,
+    /// `before`, `after`, `other` (neither; recovery will refuse), or
+    /// `unreadable`.
+    pub found: &'static str,
+}
+
+/// One entry of the project history, newest first in [`HistoryView`].
+#[derive(Debug, Serialize)]
+pub struct HistoryEntryView {
+    pub revision: i64,
+    /// The provenance record of the change: its time, actor, and activity.
+    pub provenance: ProvenanceRecord,
+    /// The operations of the change set; empty for the creation, a
+    /// migration, and a rollback.
+    pub operations: Vec<Operation>,
+    /// Why the project cannot be rolled back to this entry, or `None` if a
+    /// rollback can be planned.
+    pub not_restorable: Option<&'static str>,
+}
+
+/// The project history.
+#[derive(Debug, Serialize)]
+pub struct HistoryView {
+    pub entries: Vec<HistoryEntryView>,
+}
+
+/// A rollback plan for the user to approve (ADR-0011, ADR-0018).
+#[derive(Debug, Serialize)]
+pub struct RollbackPlanView {
+    pub target_revision: i64,
+    pub current_revision: i64,
+    /// `format`, `domains`, or `project`, if they change.
+    pub parts: Vec<String>,
+    /// Identifiers of the records that change, are removed, or return.
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+    pub returning: Vec<String>,
+    /// The `user`-owned artifacts, which are kept as they are.
+    pub kept: Vec<KeptArtifactView>,
+    /// The artifact files that change.
+    pub files: Vec<FilePlanView>,
+    /// Task runs are not recorded yet, so actions with effects outside the
+    /// project are unknown; a rollback never undoes them.
+    pub irreversible_actions: &'static str,
+    /// Why the rollback cannot run. A plan with blockers cannot be approved.
+    pub blockers: Vec<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct KeptArtifactView {
+    pub artifact: String,
+    /// `absent` (the target state does not contain it), `different`, or
+    /// `same`.
+    pub target: &'static str,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct FilePlanView {
+    pub artifact: String,
+    pub path: String,
+    /// `create`, `replace`, or `remove`.
+    pub action: &'static str,
 }
 
 /// The state of an artifact file compared with its recorded content. A
@@ -90,15 +170,104 @@ pub struct ProjectListView {
 pub struct ProjectService {
     store: ProjectStore,
     current: Option<OpenProject>,
+    /// The rollback plan last shown to the user, which `roll_back` runs.
+    /// Cleared by every other operation.
+    pending: Option<RollbackPlan>,
     clock: SystemClock,
     ids: UuidV7Generator,
 }
 
-fn view(project: &OpenProject) -> ProjectView {
-    ProjectView {
+fn view(project: &OpenProject) -> Result<ProjectView, String> {
+    Ok(ProjectView {
         id: project.id().to_string(),
         document: project.project().document().clone(),
         artifacts: None,
+        interrupted_rollback: interrupted_files(project)?,
+    })
+}
+
+/// A view that also checks every artifact file.
+fn checked_view(project: &OpenProject) -> Result<ProjectView, String> {
+    let mut result = view(project)?;
+    result.artifacts = Some(artifact_checks(project));
+    Ok(result)
+}
+
+fn interrupted_files(project: &OpenProject) -> Result<Option<Vec<InterruptedFileView>>, String> {
+    let Some(interrupted) = project.interrupted_rollback().map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let digest = |d: &Option<Digest>| d.as_ref().map(|d| d.as_str().to_owned());
+    let files = interrupted
+        .files
+        .iter()
+        .map(|file| {
+            let found = match &file.found {
+                FoundFile::Unreadable(_) => "unreadable",
+                found => {
+                    let found = match found {
+                        FoundFile::File { digest, .. } => Some(digest),
+                        _ => None,
+                    };
+                    if found == file.before.as_ref() {
+                        "before"
+                    } else if found == file.after.as_ref() {
+                        "after"
+                    } else {
+                        "other"
+                    }
+                }
+            };
+            InterruptedFileView {
+                path: file.path.as_str().to_owned(),
+                before: digest(&file.before),
+                after: digest(&file.after),
+                found,
+            }
+        })
+        .collect();
+    Ok(Some(files))
+}
+
+fn plan_view(plan: &RollbackPlan) -> RollbackPlanView {
+    RollbackPlanView {
+        target_revision: plan.target.revision,
+        current_revision: plan.current_revision,
+        parts: plan.records.parts.clone(),
+        changed: plan.records.changed.clone(),
+        removed: plan.records.removed.clone(),
+        returning: plan.records.returning.clone(),
+        kept: plan
+            .kept
+            .iter()
+            .map(|kept| KeptArtifactView {
+                artifact: kept.artifact.to_string(),
+                target: match kept.target {
+                    KeptTarget::Absent => "absent",
+                    KeptTarget::Different => "different",
+                    KeptTarget::Same => "same",
+                },
+            })
+            .collect(),
+        files: plan
+            .files
+            .iter()
+            .filter_map(|file| {
+                let action = match file.action {
+                    FileAction::Unchanged => return None,
+                    FileAction::Create { .. } => "create",
+                    FileAction::Replace { .. } => "replace",
+                    FileAction::Remove { .. } => "remove",
+                };
+                Some(FilePlanView {
+                    artifact: file.artifact.to_string(),
+                    path: file.path.as_str().to_owned(),
+                    action,
+                })
+            })
+            .collect(),
+        irreversible_actions: "not_recorded",
+        blockers: plan.blockers.iter().map(ToString::to_string).collect(),
     }
 }
 
@@ -111,6 +280,7 @@ impl ProjectService {
         Self {
             store: ProjectStore::new(root, Arc::new(registry)),
             current: None,
+            pending: None,
             clock: SystemClock,
             ids: UuidV7Generator,
         }
@@ -134,7 +304,7 @@ impl ProjectService {
                 &mut self.ids,
             )
             .map_err(|e| e.to_string())?;
-        let result = view(&project);
+        let result = view(&project)?;
         self.current = Some(project);
         Ok(result)
     }
@@ -182,8 +352,7 @@ impl ProjectService {
             Err(StoreError::NeedsMigration(_)) => return Err(self.migration_required(id)),
             Err(error) => return Err(error.to_string()),
         };
-        let mut result = view(&project);
-        result.artifacts = Some(artifact_checks(&project));
+        let result = checked_view(&project)?;
         self.current = Some(project);
         Ok(result)
     }
@@ -219,6 +388,7 @@ impl ProjectService {
     /// silently drops repeated keys.
     pub fn apply_user_changes(&mut self, changes: &str) -> Result<ProjectView, String> {
         let changes = ChangeSet::from_json(changes.as_bytes()).map_err(|e| e.to_string())?;
+        self.pending = None;
         let project = self.current.as_mut().ok_or("No project is open.")?;
         project
             .apply(
@@ -228,11 +398,120 @@ impl ProjectService {
                 &mut self.ids,
             )
             .map_err(|e| e.to_string())?;
-        Ok(view(project))
+        view(project)
+    }
+
+    /// The history of the open project, newest entry first. Entries that
+    /// cannot be rolled back to are marked with the reason.
+    pub fn history(&self) -> Result<HistoryView, String> {
+        let project = self.current.as_ref().ok_or("No project is open.")?;
+        let entries = project.history().map_err(|e| e.to_string())?;
+        let records = &project.project().document().provenance;
+        let record = |entry: &text2create_store::HistoryEntry| {
+            records.iter().find(|r| r.id == entry.provenance).cloned()
+        };
+        // States before the last migration cannot be rebuilt (ADR-0018).
+        let last_migration = entries.iter().rposition(|entry| {
+            matches!(
+                record(entry).map(|r| r.activity),
+                Some(Activity::Migration { .. })
+            )
+        });
+        let mut views = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let provenance = record(entry).ok_or_else(|| {
+                format!(
+                    "The history entry {} names a provenance record the project does not have.",
+                    entry.revision
+                )
+            })?;
+            let not_restorable = if index + 1 == entries.len() {
+                Some("current")
+            } else if last_migration.is_some_and(|m| index < m) {
+                Some("before_migration")
+            } else {
+                None
+            };
+            views.push(HistoryEntryView {
+                revision: entry.revision,
+                provenance,
+                operations: entry
+                    .changes
+                    .as_ref()
+                    .map(|c| c.operations.clone())
+                    .unwrap_or_default(),
+                not_restorable,
+            });
+        }
+        views.reverse();
+        Ok(HistoryView { entries: views })
+    }
+
+    /// Plans a rollback of the open project to the state after history
+    /// entry `revision` without changing anything, and keeps the plan for
+    /// [`ProjectService::roll_back`].
+    pub fn plan_rollback(&mut self, revision: i64) -> Result<RollbackPlanView, String> {
+        self.pending = None;
+        let project = self.current.as_ref().ok_or("No project is open.")?;
+        let plan = project.plan_rollback(revision).map_err(|e| match e {
+            StoreError::Rebuild(RebuildError::MigrationBoundary { .. }) => {
+                "This state was saved before the project was migrated and cannot be restored."
+                    .to_owned()
+            }
+            e => e.to_string(),
+        })?;
+        let result = plan_view(&plan);
+        if plan.blockers.is_empty() {
+            self.pending = Some(plan);
+        }
+        Ok(result)
+    }
+
+    /// Runs the rollback that the user approved: the plan last returned by
+    /// [`ProjectService::plan_rollback`], which must be for the same target
+    /// and current revision. The store runs it only if the project still
+    /// matches the plan. Every artifact file is checked afterwards.
+    pub fn roll_back(
+        &mut self,
+        target_revision: i64,
+        current_revision: i64,
+    ) -> Result<ProjectView, String> {
+        let plan = self
+            .pending
+            .take()
+            .filter(|p| {
+                p.target.revision == target_revision && p.current_revision == current_revision
+            })
+            .ok_or("This rollback was not reviewed. Review it again before you approve it.")?;
+        let project = self.current.as_mut().ok_or("No project is open.")?;
+        match project.rollback(&plan, &mut self.clock, &mut self.ids) {
+            Ok(_) => checked_view(project),
+            Err(StoreError::RollbackOutdated) => Err(
+                "The project or one of its files changed after you reviewed the rollback. Review it again."
+                    .to_owned(),
+            ),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Forgets the rollback plan the user reviewed, so it can no longer be
+    /// approved. Nothing else changes.
+    pub fn cancel_rollback(&mut self) {
+        self.pending = None;
+    }
+
+    /// Returns the files of an interrupted rollback to their recorded
+    /// content, so the project can be changed again.
+    pub fn recover_rollback(&mut self) -> Result<ProjectView, String> {
+        self.pending = None;
+        let project = self.current.as_mut().ok_or("No project is open.")?;
+        project.recover_rollback().map_err(|e| e.to_string())?;
+        checked_view(project)
     }
 
     /// Closes the open project, if any.
     pub fn close(&mut self) -> Result<(), String> {
+        self.pending = None;
         match self.current.take() {
             Some(project) => project.close().map_err(|e| e.to_string()),
             None => Ok(()),
@@ -282,6 +561,45 @@ pub fn apply_project_changes(
 #[tauri::command]
 pub fn close_project(state: tauri::State<'_, ProjectState>) -> Result<(), String> {
     lock(&state)?.close()
+}
+
+#[tauri::command]
+pub fn project_history(state: tauri::State<'_, ProjectState>) -> Result<HistoryView, String> {
+    lock(&state)?.history()
+}
+
+#[tauri::command]
+pub fn plan_project_rollback(
+    state: tauri::State<'_, ProjectState>,
+    revision: i64,
+) -> Result<RollbackPlanView, String> {
+    lock(&state)?.plan_rollback(revision)
+}
+
+/// Runs the rollback the user approved in the interface. Only the plan last
+/// returned by `plan_project_rollback` can be approved.
+#[tauri::command]
+pub fn roll_back_project(
+    state: tauri::State<'_, ProjectState>,
+    target_revision: i64,
+    current_revision: i64,
+) -> Result<ProjectView, String> {
+    lock(&state)?.roll_back(target_revision, current_revision)
+}
+
+/// Cancels the review of a rollback: the plan last returned by
+/// `plan_project_rollback` can no longer be approved.
+#[tauri::command]
+pub fn cancel_project_rollback(state: tauri::State<'_, ProjectState>) -> Result<(), String> {
+    lock(&state)?.cancel_rollback();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn recover_project_rollback(
+    state: tauri::State<'_, ProjectState>,
+) -> Result<ProjectView, String> {
+    lock(&state)?.recover_rollback()
 }
 
 #[cfg(test)]
@@ -534,5 +852,260 @@ mod tests {
         );
         // The difference is reported, not recorded.
         assert_eq!(opened.document, recorded);
+    }
+
+    /// A service with an open project that has a generated artifact `g.md`
+    /// written with `one` (entry 3) and then `two` (entry 4), and a rename
+    /// (entry 5).
+    fn history_fixture(dir: &TempDir) -> ProjectService {
+        use text2create_store::{ArtifactWrite, WriteMode};
+        let mut service = ProjectService::new(dir.0.clone());
+        service.create("History", None).unwrap(); // 1
+        let view = service
+            .apply_user_changes(
+                r#"{"inputs": [], "operations": [
+                {"op": "add_artifact", "kind": "core.document", "path": "g.md", "ownership": "generated"}]}"#,
+            )
+            .unwrap(); // 2
+        let artifact = view.document.artifacts[0].id;
+        for (bytes, mode) in [
+            (&b"one"[..], WriteMode::Create),
+            (
+                &b"two"[..],
+                WriteMode::Replace {
+                    expected: Digest::try_from(
+                        "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"
+                            .to_owned(),
+                    )
+                    .unwrap(),
+                },
+            ),
+        ] {
+            let (clock, generator) = (&mut service.clock, &mut service.ids);
+            service
+                .current
+                .as_mut()
+                .unwrap()
+                .write_artifact(
+                    &Source::user_edit(),
+                    ArtifactWrite {
+                        artifact,
+                        bytes,
+                        mode,
+                        inputs: Vec::new(),
+                    },
+                    clock,
+                    generator,
+                )
+                .unwrap(); // 3, 4
+        }
+        service.apply_user_changes(RENAME).unwrap(); // 5
+        service
+    }
+
+    fn file(dir: &TempDir, service: &ProjectService) -> Vec<u8> {
+        let id = service.current.as_ref().unwrap().id().to_string();
+        fs::read(dir.0.join(id).join("files/g.md")).unwrap()
+    }
+
+    #[test]
+    fn the_history_lists_entries_newest_first_with_their_operations() {
+        let dir = TempDir::new("history");
+        let service = history_fixture(&dir);
+        let history = service.history().unwrap();
+        let summary: Vec<_> = history
+            .entries
+            .iter()
+            .map(|e| {
+                let ops: Vec<String> = e
+                    .operations
+                    .iter()
+                    .map(|op| {
+                        serde_json::to_value(op).unwrap()["op"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect();
+                (e.revision, ops, e.not_restorable)
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (5, vec!["set_project_info".to_owned()], Some("current")),
+                (4, vec!["record_artifact_content".to_owned()], None),
+                (3, vec!["record_artifact_content".to_owned()], None),
+                (2, vec!["add_artifact".to_owned()], None),
+                (1, vec![], None),
+            ]
+        );
+        assert!(
+            history
+                .entries
+                .iter()
+                .all(|e| e.provenance.actor == text2create_ir::model::Actor::User {})
+        );
+        // The provenance record is serialized as the frontend expects.
+        let json = serde_json::to_value(&history).unwrap();
+        assert_eq!(
+            json["entries"][0]["provenance"]["activity"]["type"],
+            "user_edit"
+        );
+        assert_eq!(json["entries"][0]["operations"][0]["name"], "Renamed");
+    }
+
+    #[test]
+    fn only_the_reviewed_plan_can_be_approved() {
+        let dir = TempDir::new("approval");
+        let mut service = history_fixture(&dir);
+
+        // Without a reviewed plan, nothing runs.
+        let error = service.roll_back(3, 5).unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+
+        let plan = service.plan_rollback(3).unwrap();
+        assert_eq!((plan.target_revision, plan.current_revision), (3, 5));
+        assert_eq!(plan.parts, ["project"]);
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(
+            (plan.files[0].path.as_str(), plan.files[0].action),
+            ("g.md", "replace")
+        );
+        assert!(plan.blockers.is_empty());
+        // Another target than the reviewed one is refused, and the review
+        // is used up.
+        let error = service.roll_back(2, 5).unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+        let error = service.roll_back(3, 5).unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+
+        // Any other operation clears the review.
+        service.plan_rollback(3).unwrap();
+        service
+            .apply_user_changes(RENAME.replace("Renamed", "Again").as_str())
+            .unwrap();
+        let error = service.roll_back(3, 5).unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+        assert_eq!(service.history().unwrap().entries.len(), 6);
+    }
+
+    #[test]
+    fn a_cancelled_plan_cannot_be_approved_and_nothing_changes() {
+        let dir = TempDir::new("cancel");
+        let mut service = history_fixture(&dir);
+        let snapshot = |service: &ProjectService| {
+            let project = service.current.as_ref().unwrap();
+            (
+                serde_json::to_value(&view(project).unwrap().document).unwrap(),
+                serde_json::to_value(service.history().unwrap()).unwrap(),
+                file(&dir, service),
+            )
+        };
+        let before = snapshot(&service);
+
+        let plan = service.plan_rollback(3).unwrap();
+        assert!(plan.blockers.is_empty());
+        service.cancel_rollback();
+        assert_eq!(snapshot(&service), before);
+        let error = service
+            .roll_back(plan.target_revision, plan.current_revision)
+            .unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+        assert_eq!(snapshot(&service), before);
+        // Cancelling without a reviewed plan changes nothing either.
+        service.cancel_rollback();
+        assert_eq!(snapshot(&service), before);
+    }
+
+    #[test]
+    fn an_approved_rollback_restores_the_project_and_its_file() {
+        let dir = TempDir::new("rollback");
+        let mut service = history_fixture(&dir);
+        let plan = service.plan_rollback(3).unwrap();
+        let view = service
+            .roll_back(plan.target_revision, plan.current_revision)
+            .unwrap();
+        assert_eq!(view.document.project.name.as_str(), "History");
+        assert_eq!(file(&dir, &service), b"one");
+        let checks = view.artifacts.unwrap();
+        assert_eq!(checks[0].status, "unchanged");
+        assert_eq!(view.interrupted_rollback, None);
+        let history = service.history().unwrap();
+        assert_eq!(history.entries.len(), 6);
+        assert!(history.entries[0].operations.is_empty());
+        assert!(matches!(
+            history.entries[0].provenance.activity,
+            Activity::Restore { .. }
+        ));
+    }
+
+    #[test]
+    fn a_rollback_reviewed_before_a_change_outside_text2create_is_refused() {
+        let dir = TempDir::new("outdated");
+        let mut service = history_fixture(&dir);
+        let plan = service.plan_rollback(3).unwrap();
+        let id = service.current.as_ref().unwrap().id().to_string();
+        let path = dir.0.join(id).join("files/g.md");
+        fs::write(&path, b"external").unwrap();
+        let error = service
+            .roll_back(plan.target_revision, plan.current_revision)
+            .unwrap_err();
+        assert!(error.contains("changed after you reviewed"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        // Planning again shows the blocker, and a blocked plan cannot be
+        // approved.
+        let plan = service.plan_rollback(3).unwrap();
+        assert_eq!(plan.blockers.len(), 1);
+        assert!(plan.blockers[0].contains("changed outside Text2Create"));
+        let error = service
+            .roll_back(plan.target_revision, plan.current_revision)
+            .unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+    }
+
+    #[test]
+    fn an_interrupted_rollback_is_shown_and_recovered() {
+        let dir = TempDir::new("interrupted");
+        let mut service = history_fixture(&dir);
+        let id = service.current.as_ref().unwrap().id().to_string();
+        service.close().unwrap();
+        // A journal left by a rollback to entry 3 that stopped after
+        // replacing the file: the document was not saved.
+        let one = "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed";
+        let two = "sha256:3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3";
+        let project = dir.0.join(&id);
+        let artifact = {
+            let view = service.open(&id).unwrap();
+            service.close().unwrap();
+            view.document.artifacts[0].id.to_string()
+        };
+        rusqlite::Connection::open(project.join(text2create_store::DATABASE_FILE))
+            .unwrap()
+            .execute(
+                "INSERT INTO rollback_journal (path, artifact, before, after) VALUES ('g.md', ?1, ?2, ?3)",
+                [&artifact, two, one],
+            )
+            .unwrap();
+        fs::write(project.join("files/g.md"), b"one").unwrap();
+
+        let view = service.open(&id).unwrap();
+        assert_eq!(
+            view.interrupted_rollback,
+            Some(vec![InterruptedFileView {
+                path: "g.md".to_owned(),
+                before: Some(two.to_owned()),
+                after: Some(one.to_owned()),
+                found: "after",
+            }])
+        );
+        let error = service.apply_user_changes(RENAME).unwrap_err();
+        assert!(error.contains("interrupted"), "{error}");
+
+        let view = service.recover_rollback().unwrap();
+        assert_eq!(view.interrupted_rollback, None);
+        assert_eq!(file(&dir, &service), b"two");
+        assert_eq!(view.artifacts.unwrap()[0].status, "unchanged");
+        service.apply_user_changes(RENAME).unwrap();
     }
 }

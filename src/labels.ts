@@ -173,3 +173,33 @@ export function formatSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${number.format(bytes / 1024)} KB`;
   return `${number.format(bytes / (1024 * 1024))} MB`;
 }
+
+const OPERATIONS: Record<string, string> = {
+  set_project_info: "Changed the project name or description",
+  declare_domain: "Added a domain",
+  add_requirement: "Added a requirement",
+  edit_requirement: "Edited a requirement",
+  decide_requirement: "Confirmed or rejected a requirement",
+  supersede_requirement: "Replaced a requirement",
+  add_entity: "Added an entity",
+  edit_entity: "Edited an entity",
+  decide_entity: "Confirmed or rejected an entity",
+  add_artifact: "Added a file",
+  record_artifact_content: "Wrote a file",
+  add_link: "Added a link",
+  add_plan: "Added a plan",
+  decide_plan: "Approved or rejected a plan",
+  set_task_disposition: "Changed a task",
+  record_validation: "Recorded a validation",
+};
+
+/** A plain-language label for a change set operation. */
+export function operationLabel(op: string): string {
+  return OPERATIONS[op] ?? op;
+}
+
+export const FILE_ACTION: Record<"create" | "replace" | "remove", string> = {
+  create: "Created again",
+  replace: "Restored to its earlier content",
+  remove: "Removed",
+};
