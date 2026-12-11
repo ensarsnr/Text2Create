@@ -1,16 +1,20 @@
-//! Planning a rollback to an earlier state (ADR-0018). A plan lists what a
-//! rollback would change in the Project IR and in the artifact files, and
-//! what blocks it. Planning only reads: the rollback itself, its approval,
-//! and file restoration are later steps of #14.
+//! Planning and running a rollback to an earlier state (ADR-0018). A plan
+//! lists what a rollback would change in the Project IR and in the artifact
+//! files, and what blocks it. Planning only reads. A rollback runs only with
+//! a plan the user approved, and only if the project still matches it.
+//! Restoring artifact files is a later step of #14: until then, a rollback
+//! that would change a file is refused.
 
 use crate::artifacts::inspect_path;
 use crate::rebuild::{RebuiltState, last_migration};
-use crate::{OpenProject, StoreError};
+use crate::{HistoryEntry, OpenProject, StoreError};
 use std::collections::BTreeMap;
 use text2create_ir::ids::ArtifactId;
+use text2create_ir::ids::ProvenanceId;
 use text2create_ir::model::{Artifact, Ownership};
 use text2create_ir::scalar::{Digest, ProjectPath};
-use text2create_ir::{KeptArtifact, PreviousRevisions, RecordChanges};
+use text2create_ir::source::{Clock, IdGenerator, Source};
+use text2create_ir::{KeptArtifact, PreviousRevisions, RecordChanges, WriteEnv};
 
 /// What a rollback to an earlier history entry would do, and what blocks it.
 ///
@@ -92,31 +96,39 @@ pub enum FoundFile {
     Unreadable(String),
 }
 
-/// Why a rollback cannot run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Why a rollback cannot run. Paths in messages are relative to the
+/// project's `files/` directory.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RollbackBlocker {
     /// The final project cannot be built or fails the loading checks, for
     /// example because a kept `user`-owned artifact conflicts with the
     /// target state.
+    #[error("{0}")]
     Project(String),
     /// A file the rollback changes does not have its recorded content.
+    #[error("`{}` was changed outside Text2Create", .path.as_str())]
     ExternallyModified {
         path: ProjectPath,
         recorded: Digest,
         found: Digest,
     },
     /// A file the rollback changes is recorded but does not exist.
+    #[error("`{}` is missing", .path.as_str())]
     Missing { path: ProjectPath, recorded: Digest },
     /// A file exists where the rollback creates one, without recorded
     /// content.
+    #[error("`{}` exists but was not recorded", .path.as_str())]
     Unrecorded { path: ProjectPath, found: Digest },
     /// A file the rollback changes could not be checked.
+    #[error("`{}` could not be checked: {reason}", .path.as_str())]
     Unreadable { path: ProjectPath, reason: String },
     /// Content the rollback writes is not retained, for example because it
     /// was recorded before content was retained or is larger than
     /// [`crate::MAX_RETAINED_CONTENT`].
+    #[error("the earlier content of `{}` was not kept", .path.as_str())]
     ContentNotRetained { path: ProjectPath, content: Digest },
     /// Content the rollback writes is retained, but damaged.
+    #[error("the earlier content of `{}` is damaged: {reason}", .path.as_str())]
     ContentDamaged {
         path: ProjectPath,
         content: Digest,
@@ -132,7 +144,17 @@ impl OpenProject {
     /// Everything that blocks the rollback is listed in the plan.
     pub fn plan_rollback(&self, revision: i64) -> Result<RollbackPlan, StoreError> {
         let entries = self.current_history()?;
-        let target = self.rebuild_from(&entries, revision)?;
+        self.plan_from(&entries, revision)
+    }
+
+    /// Plans a rollback from `entries`, the complete history read by
+    /// [`OpenProject::current_history`].
+    fn plan_from(
+        &self,
+        entries: &[HistoryEntry],
+        revision: i64,
+    ) -> Result<RollbackPlan, StoreError> {
+        let target = self.rebuild_from(entries, revision)?;
         let current_digest = entries
             .last()
             .expect("a rebuilt state has entries")
@@ -142,18 +164,7 @@ impl OpenProject {
         // format and domain versions of their time. They are not read: every
         // record of a state after the migration already has a revision at
         // least as high as any it had before it.
-        let since = last_migration(&self.project, &entries).unwrap_or(0);
-        let mut previous = PreviousRevisions::new();
-        for entry in &entries[since..] {
-            previous
-                .record_previous_versions(entry.previous.as_bytes())
-                .map_err(|e| {
-                    StoreError::Corrupt(format!(
-                        "history entry {} has invalid previous versions: {e}",
-                        entry.revision
-                    ))
-                })?;
-        }
+        let previous = self.previous_revisions(entries)?;
         let mut plan = RollbackPlan {
             current_revision: self.revision,
             current_digest,
@@ -186,6 +197,81 @@ impl OpenProject {
             plan.files.push(file);
         }
         Ok(plan)
+    }
+
+    /// Runs the rollback that the user approved as `approved`, a plan from
+    /// [`OpenProject::plan_rollback`] (ADR-0011, ADR-0018).
+    ///
+    /// The rollback is planned again first, and runs only if the new plan is
+    /// equal to the approved one; otherwise it fails with
+    /// [`StoreError::RollbackOutdated`]. A plan with blockers fails with
+    /// [`StoreError::RollbackBlocked`], and a plan that changes artifact
+    /// files with [`StoreError::RollbackChangesFiles`], because files cannot
+    /// be restored yet.
+    ///
+    /// The Project IR is restored with `Project::restore`, as the user, with
+    /// a new provenance record that names the target state. The result is
+    /// saved with a new history entry, which has no change set, in one
+    /// transaction, so the rollback can itself be rolled back. On error,
+    /// the open project, the database, and the files are unchanged. Returns
+    /// the provenance record of the rollback.
+    pub fn rollback(
+        &mut self,
+        approved: &RollbackPlan,
+        clock: &mut dyn Clock,
+        ids: &mut dyn IdGenerator,
+    ) -> Result<ProvenanceId, StoreError> {
+        let entries = self.current_history()?;
+        let plan = self.plan_from(&entries, approved.target.revision)?;
+        if plan != *approved {
+            return Err(StoreError::RollbackOutdated);
+        }
+        if !plan.blockers.is_empty() {
+            return Err(StoreError::RollbackBlocked(plan.blockers));
+        }
+        if plan.files.iter().any(|f| f.action != FileAction::Unchanged) {
+            return Err(StoreError::RollbackChangesFiles);
+        }
+        let previous = self.previous_revisions(&entries)?;
+        let mut next = self.project.clone();
+        let provenance = next
+            .restore(
+                &Source::user_restore(plan.target.provenance),
+                plan.target.state.as_bytes(),
+                &previous,
+                &mut WriteEnv {
+                    registry: &self.registry,
+                    clock,
+                    ids,
+                },
+            )
+            .map_err(StoreError::Restore)?;
+        self.commit(next, None, provenance, None)?;
+        Ok(provenance)
+    }
+
+    /// The highest earlier revisions of records, from the previous versions
+    /// in `entries` since the last migration. Entries before it record
+    /// previous versions in the format and domain versions of their time.
+    /// They are not read: every record of a state after the migration
+    /// already has a revision at least as high as any it had before it.
+    fn previous_revisions(
+        &self,
+        entries: &[HistoryEntry],
+    ) -> Result<PreviousRevisions, StoreError> {
+        let since = last_migration(&self.project, entries).unwrap_or(0);
+        let mut previous = PreviousRevisions::new();
+        for entry in &entries[since..] {
+            previous
+                .record_previous_versions(entry.previous.as_bytes())
+                .map_err(|e| {
+                    StoreError::Corrupt(format!(
+                        "history entry {} has invalid previous versions: {e}",
+                        entry.revision
+                    ))
+                })?;
+        }
+        Ok(previous)
     }
 
     fn plan_file(

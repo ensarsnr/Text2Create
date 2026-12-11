@@ -273,7 +273,7 @@ impl OpenProject {
                     size_bytes,
                     bytes: write.bytes,
                 };
-                self.commit(next, &changes, &applied, Some(retain))
+                self.commit(next, Some(&changes), applied.provenance, Some(retain))
             });
         match saved {
             Ok(()) => {
