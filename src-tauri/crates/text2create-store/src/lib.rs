@@ -12,18 +12,21 @@
 //! ```
 //!
 //! The database stores the Project IR document in canonical JSON. It is
-//! written only with the output of [`Project::create`] or [`Project::apply`],
+//! written only with the output of [`Project::create`], [`Project::apply`],
+//! [`Project::restore`], or [`Project::migrate`],
 //! and read only through [`Project::load`], so every IR rule applies to stored
 //! data. A document written with an older format or domain version is opened
 //! only after the user approved a [`MigrationPlan`] and [`ProjectStore::migrate`]
 //! has backed it up and migrated it with [`Project::migrate`]. Artifact files
 //! are written by [`OpenProject::write_artifact`], which records their content
-//! through the same write path. Every save of a creation, a change set, or a
-//! migration also adds an entry to the project history in the same
+//! through the same write path. Every save of a creation, a change set, a
+//! migration, or a rollback also adds an entry to the project history in the same
 //! transaction ([`OpenProject::history`], ADR-0018). A migration is a history
 //! boundary: earlier states cannot be rebuilt across it
-//! ([`RebuildError::MigrationBoundary`]). This crate adds no other way to
-//! change a project, and it has no Tauri dependency.
+//! ([`RebuildError::MigrationBoundary`]). [`OpenProject::rollback`] runs a
+//! rollback plan the user approved with [`Project::restore`] and saves it in
+//! the same way. This crate adds no other way to change a project, and it has
+//! no Tauri dependency.
 
 #![forbid(unsafe_code)]
 
@@ -59,7 +62,8 @@ use text2create_ir::ids::{ProjectId, ProvenanceId};
 use text2create_ir::scalar::{Digest, Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_ir::{
-    Applied, LoadError, MigrateError, MigrationStep, PendingStep, Project, WriteEnv, WriteError,
+    Applied, LoadError, MigrateError, MigrationStep, PendingStep, Project, RestoreError, WriteEnv,
+    WriteError,
 };
 
 /// File name of the project database inside a project directory.
@@ -119,10 +123,31 @@ pub enum StoreError {
     /// plan was made, so the approved plan no longer describes the migration.
     #[error("the project changed after the migration was approved; review the migration again")]
     PlanOutdated,
+    /// The project or one of its files changed after the rollback plan was
+    /// made, so the approved plan no longer describes the rollback. Nothing
+    /// was changed.
+    #[error("the project changed after the rollback was approved; review the rollback again")]
+    RollbackOutdated,
+    /// The approved rollback plan lists what blocks the rollback. Nothing was
+    /// changed.
+    #[error("the rollback cannot run: {}", blockers_text(.0))]
+    RollbackBlocked(Vec<RollbackBlocker>),
+    /// The rollback would change artifact files, which this build cannot
+    /// restore yet (#14). Nothing was changed.
+    #[error("the rollback would change artifact files, which cannot be restored yet")]
+    RollbackChangesFiles,
+    /// The Project IR refused the restore. Nothing was changed.
+    #[error("the rollback was refused: {0}")]
+    Restore(#[source] RestoreError),
     #[error("database error: {0}")]
     Sqlite(#[source] rusqlite::Error),
     #[error("file system error: {0}")]
     Io(#[from] io::Error),
+}
+
+fn blockers_text(blockers: &[RollbackBlocker]) -> String {
+    let reasons: Vec<String> = blockers.iter().map(ToString::to_string).collect();
+    reasons.join("; ")
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -179,7 +204,7 @@ pub struct HistoryEntry {
     /// The provenance record of the change.
     pub provenance: ProvenanceId,
     /// The change set, with its operations in their original order. `None`
-    /// for the creation of the project and for a migration.
+    /// for the creation of the project, a migration, and a rollback.
     pub changes: Option<ChangeSet>,
     /// The previous versions of what the change modified, as a JSON object
     /// (see [`Project::previous_versions`]); `{}` for the creation and for a
@@ -482,7 +507,7 @@ impl OpenProject {
         ids: &mut dyn IdGenerator,
     ) -> Result<Applied, StoreError> {
         let (next, applied) = self.prepare(source, changes, clock, ids)?;
-        self.commit(next, changes, &applied, None)?;
+        self.commit(next, Some(changes), applied.provenance, None)?;
         Ok(applied)
     }
 
@@ -550,20 +575,22 @@ impl OpenProject {
         Ok((next, applied))
     }
 
-    /// Saves a project returned by [`OpenProject::prepare`] for `changes`,
-    /// together with its history entry and the content to retain, in one
-    /// transaction and makes it the open project.
-    fn commit(
+    /// Saves `next`, the open project after the change recorded by
+    /// `provenance`, together with its history entry and the content to
+    /// retain, in one transaction and makes it the open project. `changes`
+    /// is the change set of a change made with [`OpenProject::prepare`];
+    /// a rollback has none.
+    pub(crate) fn commit(
         &mut self,
         next: Project,
-        changes: &ChangeSet,
-        applied: &Applied,
+        changes: Option<&ChangeSet>,
+        provenance: ProvenanceId,
         retain: Option<Retain<'_>>,
     ) -> Result<(), StoreError> {
         if let Some(retain) = &retain {
             retain.check()?;
         }
-        let updated_at = provenance_time(&next, applied.provenance);
+        let updated_at = provenance_time(&next, provenance);
         let previous = next.previous_versions(&self.project);
         let transaction = self
             .connection
@@ -586,8 +613,8 @@ impl OpenProject {
         record_history(
             &transaction,
             self.revision + 1,
-            applied.provenance,
-            Some(changes),
+            provenance,
+            changes,
             &previous,
             &next,
         )?;

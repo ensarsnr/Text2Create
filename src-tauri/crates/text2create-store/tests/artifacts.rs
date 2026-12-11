@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use text2create_ir::change::{ChangeSet, Operation, Ref};
 use text2create_ir::domain::DomainRegistry;
-use text2create_ir::ids::{ArtifactId, ProjectId};
+use text2create_ir::ids::{ArtifactId, ProjectId, ProvenanceId};
 use text2create_ir::model::{Activity, Actor};
 use text2create_ir::scalar::{Digest, ProjectPath, Text, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
@@ -1426,4 +1426,291 @@ fn a_plan_is_stale_when_the_project_or_a_file_changes() {
     assert_eq!(plan.current_revision, 11);
     assert_ne!(plan.current_digest, approved.current_digest);
     assert_ne!(plan, approved);
+}
+
+// --------------------------------------------------------------- rollbacks
+
+/// Runs an approved rollback.
+fn roll_back(env: &mut Env, plan: &RollbackPlan) -> Result<ProvenanceId, StoreError> {
+    let (clock, ids) = (&mut env.clock, &mut env.ids);
+    env.project.as_mut().unwrap().rollback(plan, clock, ids)
+}
+
+/// Runs a rollback that must fail, and checks that it changed neither the
+/// database, nor a file, nor the open project.
+#[track_caller]
+fn refused(env: &mut Env, plan: &RollbackPlan) -> StoreError {
+    let before = (snapshot(env), env.project().project().to_canonical_json());
+    let error = roll_back(env, plan).unwrap_err();
+    let after = (snapshot(env), env.project().project().to_canonical_json());
+    assert_eq!(after, before, "a refused rollback changed something");
+    error
+}
+
+fn state_digest(env: &mut Env) -> Digest {
+    digest(env.project().project().to_state_json().as_bytes())
+}
+
+/// Checks that the open project is the stored one, that it passes the
+/// loading checks after a restart, and that its history ends with an entry
+/// for its current state.
+#[track_caller]
+fn assert_saved(env: &mut Env) {
+    let open = env.project().project().to_canonical_json();
+    let (stored, revision) = env.stored();
+    assert_eq!(stored, open);
+    env.reopen();
+    assert_eq!(env.project().project().to_canonical_json(), open);
+    let entries = env.project().history().unwrap();
+    let last = entries.last().unwrap();
+    assert_eq!(last.revision, revision);
+    assert_eq!(last.state_digest, state_digest(env));
+}
+
+#[test]
+fn a_rollback_restores_the_records_and_adds_a_history_entry() {
+    let Scenario {
+        mut env,
+        generated,
+        user,
+        added,
+    } = scenario();
+    let requirement = env.project().project().document().requirements[0].id;
+    let (rows, files) = snapshot(&mut env);
+    let plan = planned(&mut env, 8);
+    let target_state = plan.target.state.clone();
+
+    let provenance = roll_back(&mut env, &plan).unwrap();
+
+    let document = env.project().project().document().clone();
+    // The records of entry 8: the earlier name and no requirement.
+    assert_eq!(document.project.name.as_str(), "Artifacts");
+    assert!(document.requirements.is_empty());
+    assert_eq!(document.project.provenance.modified, provenance);
+    // The artifacts did not change, and the user-owned one keeps its
+    // current content.
+    assert_eq!(env.recorded(generated), Some(digest(b"two")));
+    assert_eq!(env.recorded(added), Some(digest(b"new")));
+    assert_eq!(env.recorded(user), Some(digest(b"edited")));
+    // One new provenance record, by the user, naming the target state.
+    let record = document.provenance.last().unwrap();
+    assert_eq!(record.id, provenance);
+    assert_eq!(record.actor, Actor::User {});
+    assert_eq!(
+        record.activity,
+        Activity::Restore {
+            target: plan.target.provenance
+        }
+    );
+    // The state is the target state, apart from the project's provenance
+    // and the user-owned artifact, which is kept as it is.
+    let state: serde_json::Value =
+        serde_json::from_str(&env.project().project().to_state_json()).unwrap();
+    let mut target: serde_json::Value = serde_json::from_str(&target_state).unwrap();
+    assert_eq!(state["artifacts"][1]["id"], user.to_string());
+    assert_ne!(target["artifacts"][1], state["artifacts"][1]);
+    target["artifacts"][1] = state["artifacts"][1].clone();
+    target["project"]["provenance"] = state["project"]["provenance"].clone();
+    assert_eq!(state, target);
+
+    // One history entry without a change set; no file and no retained
+    // content changed.
+    let entries = env.project().history().unwrap();
+    assert_eq!(entries.len(), 11);
+    let entry = &entries[10];
+    assert_eq!(entry.revision, 11);
+    assert_eq!(entry.provenance, provenance);
+    assert_eq!(entry.changes, None);
+    let (rows_after, files_after) = snapshot(&mut env);
+    assert_eq!(files_after, files);
+    assert_eq!(rows_after[rows_after.len() - 3..], rows[rows.len() - 3..]);
+    assert_saved(&mut env);
+
+    // The states before the rollback can still be rebuilt, and the rollback
+    // can itself be rolled back: the requirement returns.
+    assert_eq!(
+        env.project().rebuild_state(10).unwrap().state_digest,
+        entries[9].state_digest
+    );
+    let plan = planned(&mut env, 10);
+    assert_eq!(plan.records.returning, [requirement.to_string()]);
+    roll_back(&mut env, &plan).unwrap();
+    let document = env.project().project().document().clone();
+    assert_eq!(document.project.name.as_str(), "Renamed");
+    assert_eq!(document.requirements.len(), 1);
+    assert_eq!(document.requirements[0].id, requirement);
+    // It continues from its highest earlier revision.
+    assert_eq!(document.requirements[0].provenance.rev, 2);
+    assert_eq!(env.history_len(), 12);
+    assert_saved(&mut env);
+}
+
+#[test]
+fn records_can_be_rolled_back_to_every_earlier_entry() {
+    // A sequence of record changes without artifact content.
+    fn sequence() -> Env {
+        let mut env = Env::new(); // 1
+        apply(
+            &mut env,
+            r#"{"inputs": [], "operations": [
+            {"op": "add_requirement", "kind": "functional", "priority": "must",
+             "title": "Measure", "statement": "Measure it.",
+             "origin": {"type": "user", "quote": "Measure."}, "acceptance": []}]}"#,
+        ); // 2
+        let requirement = env.project().project().document().requirements[0].id;
+        apply(
+            &mut env,
+            &format!(
+                r#"{{"inputs": [], "operations": [
+                {{"op": "edit_requirement", "requirement": {{"id": "{requirement}"}},
+                 "kind": "constraint", "priority": "should", "title": "Measure often",
+                 "statement": "Measure it often.", "origin": {{"type": "user", "quote": "Measure."}},
+                 "acceptance": []}}]}}"#
+            ),
+        ); // 3
+        env.add("plan.txt", "generated"); // 4
+        apply(
+            &mut env,
+            &format!(
+                r#"{{"inputs": [], "operations": [
+                {{"op": "decide_requirement", "requirement": {{"id": "{requirement}"}}, "decision": "confirm"}},
+                {{"op": "set_project_info", "name": "Renamed", "description": "Changed."}}]}}"#
+            ),
+        ); // 5
+        assert_eq!(env.history_len(), 5);
+        env
+    }
+
+    for revision in 1..5 {
+        let mut env = sequence();
+        let plan = planned(&mut env, revision);
+        assert!(plan.blockers.is_empty(), "{revision}: {:?}", plan.blockers);
+        roll_back(&mut env, &plan).unwrap();
+        assert_saved(&mut env);
+        // The result is the target state apart from the provenance of the
+        // records the rollback changed.
+        let state = env.project().project().to_state_json();
+        let target = plan.target.state;
+        let strip = |json: &str| {
+            let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+            strip_provenance(&mut value);
+            value
+        };
+        assert_eq!(strip(&state), strip(&target), "entry {revision}");
+        // Rolling back again to the state before the rollback restores it,
+        // apart from provenance, too.
+        let before = env.project().history().unwrap()[4].clone();
+        let plan = planned(&mut env, 5);
+        roll_back(&mut env, &plan).unwrap();
+        assert_saved(&mut env);
+        assert_eq!(
+            env.project().project().document().project.name.as_str(),
+            "Renamed",
+            "{revision}"
+        );
+        assert_ne!(state_digest(&mut env), before.state_digest);
+    }
+    // The current state cannot be the target.
+    let mut env = sequence();
+    let plan = planned(&mut env, 5);
+    assert!(matches!(
+        refused(&mut env, &plan),
+        StoreError::RollbackBlocked(_)
+    ));
+}
+
+/// Removes every `provenance` member, recursively.
+fn strip_provenance(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("provenance");
+            map.values_mut().for_each(strip_provenance);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_provenance),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_rollback_runs_only_with_a_plan_that_still_matches() {
+    let Scenario { mut env, .. } = scenario();
+    let approved = planned(&mut env, 8);
+
+    // A file the rollback does not change was changed outside Text2Create.
+    let g = env.files().join("g.txt");
+    fs::write(&g, b"external").unwrap();
+    let error = refused(&mut env, &approved);
+    assert!(matches!(error, StoreError::RollbackOutdated), "{error}");
+    fs::write(&g, b"two").unwrap();
+
+    // The project changed after the plan was made.
+    apply(
+        &mut env,
+        r#"{"inputs": [], "operations": [{"op": "set_project_info", "name": "Later", "description": null}]}"#,
+    );
+    let error = refused(&mut env, &approved);
+    assert!(matches!(error, StoreError::RollbackOutdated), "{error}");
+
+    // Saved by another connection: nothing is changed.
+    let approved = planned(&mut env, 8);
+    let mut other = env.store().open(env.id()).unwrap();
+    let changes = ChangeSet::from_json(
+        br#"{"inputs": [], "operations": [{"op": "set_project_info", "name": "Other", "description": null}]}"#,
+    )
+    .unwrap();
+    other
+        .apply(&Source::user_edit(), &changes, &mut env.clock, &mut env.ids)
+        .unwrap();
+    other.close().unwrap();
+    let error = refused(&mut env, &approved);
+    assert!(matches!(error, StoreError::Conflict), "{error}");
+    env.reopen();
+    let plan = planned(&mut env, 8);
+    roll_back(&mut env, &plan).unwrap();
+    assert_eq!(
+        env.project().project().document().project.name.as_str(),
+        "Artifacts"
+    );
+}
+
+#[test]
+fn blocked_rollbacks_and_rollbacks_that_change_files_are_refused() {
+    let Scenario { mut env, .. } = scenario();
+    // Entry 3 needs other content in `g.txt` and no `docs/new.txt`.
+    let plan = planned(&mut env, 3);
+    assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+    let error = refused(&mut env, &plan);
+    assert!(matches!(error, StoreError::RollbackChangesFiles), "{error}");
+
+    // With a file changed outside Text2Create, the plan has a blocker.
+    fs::write(env.files().join("g.txt"), b"external").unwrap();
+    let plan = planned(&mut env, 3);
+    let error = refused(&mut env, &plan);
+    assert!(
+        matches!(&error, StoreError::RollbackBlocked(blockers) if blockers == &plan.blockers),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("`g.txt` was changed outside Text2Create"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_failed_save_changes_nothing_and_the_rollback_can_be_retried() {
+    let Scenario { mut env, .. } = scenario();
+    let plan = planned(&mut env, 8);
+    env.raw()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    let error = refused(&mut env, &plan);
+    assert!(matches!(error, StoreError::Sqlite(_)), "{error}");
+    env.raw().execute_batch("DROP TRIGGER fail;").unwrap();
+    roll_back(&mut env, &plan).unwrap();
+    assert_eq!(env.history_len(), 11);
+    assert_saved(&mut env);
 }
