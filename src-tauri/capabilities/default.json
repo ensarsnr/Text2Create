@@ -9,6 +9,10 @@
     "allow-create-project",
     "allow-list-projects",
     "allow-open-project",
-    "allow-close-project"
+    "allow-close-project",
+    "allow-project-history",
+    "allow-plan-project-rollback",
+    "allow-roll-back-project",
+    "allow-recover-project-rollback"
   ]
 }

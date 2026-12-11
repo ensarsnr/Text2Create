@@ -9,6 +9,7 @@ import {
   type Requirement,
 } from "./api";
 import { DateText } from "./DateText";
+import { HistoryPanel, InterruptedRollback } from "./HistoryPanel";
 import { TopBar } from "./TopBar";
 import {
   OWNERSHIP,
@@ -26,11 +27,13 @@ import {
 
 interface Props {
   project: ProjectView;
+  /** Called with the project after it changed, for example by a rollback. */
+  onChanged: (project: ProjectView) => void;
   /** Called after the project was closed. */
   onClosed: () => void;
 }
 
-export function ProjectWorkspace({ project, onClosed }: Props) {
+export function ProjectWorkspace({ project, onChanged, onClosed }: Props) {
   const { document } = project;
   const [closing, setClosing] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
@@ -85,6 +88,9 @@ export function ProjectWorkspace({ project, onClosed }: Props) {
           {closeError}
         </p>
       )}
+      {project.interrupted_rollback && (
+        <InterruptedRollback files={project.interrupted_rollback} onChanged={onChanged} />
+      )}
 
       <section className="panel" aria-labelledby="requirements-title">
         <h2 id="requirements-title">
@@ -124,6 +130,10 @@ export function ProjectWorkspace({ project, onClosed }: Props) {
           </ul>
         )}
       </section>
+
+      {!project.interrupted_rollback && (
+        <HistoryPanel key={project.id} document={document} onChanged={onChanged} />
+      )}
       </main>
     </div>
   );

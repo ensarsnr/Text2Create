@@ -110,8 +110,67 @@ export interface ArtifactCheck {
 export interface ProjectView {
   id: string;
   document: ProjectDocument;
-  /** Checked when a project is opened; `null` after other commands. */
+  /**
+   * Checked when a project is opened and after a rollback or its recovery;
+   * `null` after other commands.
+   */
   artifacts: ArtifactCheck[] | null;
+  /**
+   * The files of a rollback that was interrupted before it was saved, or
+   * `null`. While it is set, the project cannot be changed until the files
+   * are returned with `recoverProjectRollback`.
+   */
+  interrupted_rollback: InterruptedFile[] | null;
+}
+
+/** A file of an interrupted rollback. */
+export interface InterruptedFile {
+  path: string;
+  /** The recorded content, or `null` if there was no file. */
+  before: string | null;
+  /** The content the rollback gave the file, or `null` if it removed it. */
+  after: string | null;
+  /** Which content the file has now; `other` means neither, which blocks recovery. */
+  found: "before" | "after" | "other" | "unreadable";
+}
+
+/** One operation of a change set. Only its name is used here. */
+export interface Operation {
+  op: string;
+  [field: string]: unknown;
+}
+
+export interface HistoryEntry {
+  revision: number;
+  provenance: ProvenanceRecord;
+  /** Empty for the creation, a migration, and a rollback. */
+  operations: Operation[];
+  /** Why the project cannot be rolled back to this entry, or `null`. */
+  not_restorable: "current" | "before_migration" | null;
+}
+
+export interface History {
+  /** Newest first. */
+  entries: HistoryEntry[];
+}
+
+/** What a rollback would do, for the user to approve. */
+export interface RollbackPlan {
+  target_revision: number;
+  current_revision: number;
+  /** `format`, `domains`, or `project`, if they change. */
+  parts: string[];
+  /** Identifiers of the records that change, are removed, or return. */
+  changed: string[];
+  removed: string[];
+  returning: string[];
+  /** User-owned artifacts, which are kept as they are. */
+  kept: { artifact: string; target: "absent" | "different" | "same" }[];
+  /** The artifact files that change. */
+  files: { artifact: string; path: string; action: "create" | "replace" | "remove" }[];
+  irreversible_actions: "not_recorded";
+  /** Why the rollback cannot run; a plan with blockers cannot be approved. */
+  blockers: string[];
 }
 
 export interface ProjectListEntry {
@@ -144,6 +203,28 @@ export function openProject(id: string): Promise<ProjectView> {
 
 export function closeProject(): Promise<void> {
   return invoke<void>("close_project");
+}
+
+export function projectHistory(): Promise<History> {
+  return invoke<History>("project_history");
+}
+
+/** Plans a rollback without changing anything. Only this plan can be approved. */
+export function planProjectRollback(revision: number): Promise<RollbackPlan> {
+  return invoke<RollbackPlan>("plan_project_rollback", { revision });
+}
+
+/** Runs the rollback the user approved: the plan last returned by `planProjectRollback`. */
+export function rollBackProject(plan: RollbackPlan): Promise<ProjectView> {
+  return invoke<ProjectView>("roll_back_project", {
+    targetRevision: plan.target_revision,
+    currentRevision: plan.current_revision,
+  });
+}
+
+/** Returns the files of an interrupted rollback to their recorded content. */
+export function recoverProjectRollback(): Promise<ProjectView> {
+  return invoke<ProjectView>("recover_project_rollback");
 }
 
 /** The message of a rejected command. Rust commands reject with a string. */

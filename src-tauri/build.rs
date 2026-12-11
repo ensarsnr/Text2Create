@@ -10,6 +10,10 @@ fn main() {
             "open_project",
             "apply_project_changes",
             "close_project",
+            "project_history",
+            "plan_project_rollback",
+            "roll_back_project",
+            "recover_project_rollback",
         ]),
     ))
     .expect("failed to run tauri-build");
