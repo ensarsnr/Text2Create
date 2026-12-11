@@ -13,6 +13,7 @@
     "allow-project-history",
     "allow-plan-project-rollback",
     "allow-roll-back-project",
+    "allow-cancel-project-rollback",
     "allow-recover-project-rollback"
   ]
 }

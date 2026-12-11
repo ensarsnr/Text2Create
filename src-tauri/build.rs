@@ -13,6 +13,7 @@ fn main() {
             "project_history",
             "plan_project_rollback",
             "roll_back_project",
+            "cancel_project_rollback",
             "recover_project_rollback",
         ]),
     ))

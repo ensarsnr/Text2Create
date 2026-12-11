@@ -4,6 +4,7 @@
 
 import { useState } from "react";
 import {
+  cancelProjectRollback,
   errorMessage,
   planProjectRollback,
   projectHistory,
@@ -75,6 +76,19 @@ export function HistoryPanel({ document, onChanged }: Props) {
     }
   }
 
+  async function cancel() {
+    setBusy(true);
+    setError(null);
+    try {
+      await cancelProjectRollback();
+      setPlan(null);
+    } catch (e) {
+      setError(`The review could not be cancelled. ${errorMessage(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section className="panel" aria-labelledby="history-title">
       <h2 id="history-title">History</h2>
@@ -110,7 +124,7 @@ export function HistoryPanel({ document, onChanged }: Props) {
           document={document}
           busy={busy}
           onApprove={() => void approve(plan)}
-          onCancel={() => setPlan(null)}
+          onCancel={() => void cancel()}
         />
       )}
     </section>
@@ -272,7 +286,7 @@ export function InterruptedRollback({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const blocked = files.some((f) => f.found === "other" || f.found === "unreadable");
+  const blocked = files.filter((f) => f.found === "other" || f.found === "unreadable");
 
   async function recover() {
     setBusy(true);
@@ -300,13 +314,30 @@ export function InterruptedRollback({
           </li>
         ))}
       </ul>
-      {blocked && (
-        <p className="message error">
-          Some files were changed outside Text2Create. Restore their earlier content yourself
-          before you continue.
-        </p>
+      {blocked.length > 0 && (
+        <div className="message error">
+          <p>
+            Text2Create cannot return these files, because they were changed outside
+            Text2Create or cannot be read. Fix each of them yourself:
+          </p>
+          <ul className="mono">
+            {blocked.map((file) => (
+              <li key={file.path}>
+                {file.path}:{" "}
+                {file.before === null
+                  ? "remove it, because it did not exist before the rollback"
+                  : "return it to the content it had before the rollback"}
+              </li>
+            ))}
+          </ul>
+          <p>Then close the project and open it again.</p>
+        </div>
       )}
-      <button type="button" onClick={() => void recover()} disabled={busy}>
+      <button
+        type="button"
+        onClick={() => void recover()}
+        disabled={busy || blocked.length > 0}
+      >
         Return the files to their recorded content
       </button>
       {error && <p className="message error">{error}</p>}

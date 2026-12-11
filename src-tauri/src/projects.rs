@@ -494,6 +494,12 @@ impl ProjectService {
         }
     }
 
+    /// Forgets the rollback plan the user reviewed, so it can no longer be
+    /// approved. Nothing else changes.
+    pub fn cancel_rollback(&mut self) {
+        self.pending = None;
+    }
+
     /// Returns the files of an interrupted rollback to their recorded
     /// content, so the project can be changed again.
     pub fn recover_rollback(&mut self) -> Result<ProjectView, String> {
@@ -579,6 +585,14 @@ pub fn roll_back_project(
     current_revision: i64,
 ) -> Result<ProjectView, String> {
     lock(&state)?.roll_back(target_revision, current_revision)
+}
+
+/// Cancels the review of a rollback: the plan last returned by
+/// `plan_project_rollback` can no longer be approved.
+#[tauri::command]
+pub fn cancel_project_rollback(state: tauri::State<'_, ProjectState>) -> Result<(), String> {
+    lock(&state)?.cancel_rollback();
+    Ok(())
 }
 
 #[tauri::command]
@@ -974,6 +988,34 @@ mod tests {
         let error = service.roll_back(3, 5).unwrap_err();
         assert!(error.contains("not reviewed"), "{error}");
         assert_eq!(service.history().unwrap().entries.len(), 6);
+    }
+
+    #[test]
+    fn a_cancelled_plan_cannot_be_approved_and_nothing_changes() {
+        let dir = TempDir::new("cancel");
+        let mut service = history_fixture(&dir);
+        let snapshot = |service: &ProjectService| {
+            let project = service.current.as_ref().unwrap();
+            (
+                serde_json::to_value(&view(project).unwrap().document).unwrap(),
+                serde_json::to_value(service.history().unwrap()).unwrap(),
+                file(&dir, service),
+            )
+        };
+        let before = snapshot(&service);
+
+        let plan = service.plan_rollback(3).unwrap();
+        assert!(plan.blockers.is_empty());
+        service.cancel_rollback();
+        assert_eq!(snapshot(&service), before);
+        let error = service
+            .roll_back(plan.target_revision, plan.current_revision)
+            .unwrap_err();
+        assert!(error.contains("not reviewed"), "{error}");
+        assert_eq!(snapshot(&service), before);
+        // Cancelling without a reviewed plan changes nothing either.
+        service.cancel_rollback();
+        assert_eq!(snapshot(&service), before);
     }
 
     #[test]

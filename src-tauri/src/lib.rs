@@ -49,6 +49,7 @@ pub fn run() {
             projects::project_history,
             projects::plan_project_rollback,
             projects::roll_back_project,
+            projects::cancel_project_rollback,
             projects::recover_project_rollback,
         ])
         .run(tauri::generate_context!())

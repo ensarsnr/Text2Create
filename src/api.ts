@@ -222,6 +222,14 @@ export function rollBackProject(plan: RollbackPlan): Promise<ProjectView> {
   });
 }
 
+/**
+ * Cancels the review of a rollback, so the plan last returned by
+ * `planProjectRollback` can no longer be approved. Nothing else changes.
+ */
+export function cancelProjectRollback(): Promise<void> {
+  return invoke<void>("cancel_project_rollback");
+}
+
 /** Returns the files of an interrupted rollback to their recorded content. */
 export function recoverProjectRollback(): Promise<ProjectView> {
   return invoke<ProjectView>("recover_project_rollback");
