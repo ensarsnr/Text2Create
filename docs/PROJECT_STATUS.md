@@ -1,8 +1,8 @@
 # Project Status
 
-**Stage:** Early development — Application Foundation (Milestone 1)
+**Stage:** Early development — Project Core and Project IR (Milestone 2); one Application Foundation item (Milestone 1) remains open
 
-**Last updated:** 2026-12-03
+**Last updated:** 2026-12-11
 
 ## Summary
 
@@ -41,7 +41,7 @@ The repository contains documentation, policies, repository tooling, and a minim
 
 ## Current Focus
 
-1. Complete the remaining Milestone 1 validation items (background task with progress events and cancellation, tracked in #25).
+1. Complete the remaining Milestone 1 validation item (background task with progress events and cancellation), which is part of the task orchestration work in #25.
 2. Collect feedback on the architecture direction, the Project IR concept, and the MVP scope.
 3. Milestone 2: artifact file storage (#13) is implemented. Change history and rollback (#14) are specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback); the restore logic of the Project IR, history entries for creation, saved change sets, and saved migrations, retained artifact content, rebuilding verified earlier states from the history (states before the last migration are refused with an explicit error), and read-only rollback plans are implemented; approving and running rollbacks, file restoration, and the history screen are not.
 
