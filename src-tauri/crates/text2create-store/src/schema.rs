@@ -55,6 +55,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 0 AND 67108864),
         bytes BLOB NOT NULL CHECK (length(bytes) = size_bytes)
     ) STRICT;",
+    // 4: the journal of a rollback that changes artifact files (ADR-0018).
+    // One row per file the rollback changes, by artifact path: the artifact
+    // and the digest of the file's content before and after the rollback, or
+    // NULL if there is no file. The rows are written, together with the content before, before
+    // any file is changed, and deleted in the transaction that saves the
+    // restored document. Rows found when a project is opened mean that the
+    // rollback was interrupted before it was saved.
+    "CREATE TABLE rollback_journal (
+        path TEXT PRIMARY KEY,
+        artifact TEXT NOT NULL,
+        before TEXT,
+        after TEXT,
+        CHECK (before IS NOT NULL OR after IS NOT NULL),
+        CHECK (before IS NULL OR after IS NULL OR before != after)
+    ) STRICT;",
 ];
 
 /// The schema version this build creates and reads.
@@ -263,6 +278,40 @@ mod tests {
             .query_row("SELECT count(*) FROM content", [], |r| r.get(0))
             .unwrap();
         assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn a_database_from_before_the_rollback_journal_gets_an_empty_journal() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        transaction
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        run(&transaction, &MIGRATIONS[..3], 0).unwrap();
+        transaction.commit().unwrap();
+        assert!(table_columns(&connection, "rollback_journal").is_empty());
+
+        migrate(&mut connection, Path::new("test")).unwrap();
+        assert_eq!(header(&connection).unwrap().1, SCHEMA_VERSION);
+        assert_eq!(
+            table_columns(&connection, "rollback_journal"),
+            ["path", "artifact", "before", "after"]
+        );
+        let rows: i64 = connection
+            .query_row("SELECT count(*) FROM rollback_journal", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        // A row must name a change.
+        for (before, after) in [(None, None), (Some("a"), Some("a"))] {
+            assert!(
+                connection
+                    .execute(
+                        "INSERT INTO rollback_journal (path, artifact, before, after) VALUES ('p', 'a', ?1, ?2)",
+                        rusqlite::params![before, after],
+                    )
+                    .is_err()
+            );
+        }
     }
 
     #[test]

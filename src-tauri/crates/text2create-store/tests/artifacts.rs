@@ -1673,15 +1673,98 @@ fn a_rollback_runs_only_with_a_plan_that_still_matches() {
     );
 }
 
+/// Checks that every file in `files/` belongs to an artifact of the open
+/// project and has its recorded content, that every artifact with recorded
+/// content has its file, and that `.staging/` is empty.
+#[track_caller]
+fn assert_files_match_records(env: &mut Env) {
+    let document = env.project().project().document().clone();
+    let (_, files) = snapshot(env);
+    let mut expected: Vec<String> = document
+        .artifacts
+        .iter()
+        .filter_map(|a| {
+            let content = a.content.as_ref()?;
+            Some(format!(
+                "{FILES_DIRECTORY}/{}: {}",
+                a.path.as_str(),
+                content.digest.as_str()
+            ))
+        })
+        .collect();
+    expected.sort();
+    let found: Vec<&String> = files
+        .iter()
+        .filter(|f| f.starts_with(&format!("{FILES_DIRECTORY}/")) && !f.ends_with('/'))
+        .collect();
+    assert_eq!(found, expected.iter().collect::<Vec<_>>());
+    assert!(env.staged().is_empty(), "{:?}", env.staged());
+    assert_eq!(env.project().interrupted_rollback().unwrap(), None);
+}
+
 #[test]
-fn blocked_rollbacks_and_rollbacks_that_change_files_are_refused() {
-    let Scenario { mut env, .. } = scenario();
-    // Entry 3 needs other content in `g.txt` and no `docs/new.txt`.
+fn a_rollback_restores_artifact_files_and_their_records() {
+    let Scenario {
+        mut env,
+        generated,
+        user,
+        added,
+    } = scenario();
     let plan = planned(&mut env, 3);
     assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
-    let error = refused(&mut env, &plan);
-    assert!(matches!(error, StoreError::RollbackChangesFiles), "{error}");
+    roll_back(&mut env, &plan).unwrap();
 
+    // `g.txt` has its earlier content, `docs/new.txt` is removed with its
+    // artifact, and the user-owned file is kept.
+    let files = env.files();
+    assert_eq!(fs::read(files.join("g.txt")).unwrap(), b"one");
+    assert!(!files.join("docs/new.txt").exists());
+    assert_eq!(fs::read(files.join("u.txt")).unwrap(), b"edited");
+    assert_eq!(env.recorded(generated), Some(digest(b"one")));
+    assert_eq!(env.recorded(user), Some(digest(b"edited")));
+    let document = env.project().project().document().clone();
+    assert!(document.artifacts.iter().all(|a| a.id != added));
+    assert!(matches!(env.status(generated), ArtifactStatus::Unchanged));
+    assert_eq!(env.history_len(), 11);
+    // The removed content stays retained.
+    assert_eq!(env.retained(b"new").as_deref(), Some(&b"new"[..]));
+    assert_files_match_records(&mut env);
+    assert_saved(&mut env);
+
+    // Rolling the rollback back brings both files back.
+    let plan = planned(&mut env, 10);
+    roll_back(&mut env, &plan).unwrap();
+    let files = env.files();
+    assert_eq!(fs::read(files.join("g.txt")).unwrap(), b"two");
+    assert_eq!(fs::read(files.join("docs/new.txt")).unwrap(), b"new");
+    assert_eq!(env.recorded(added), Some(digest(b"new")));
+    assert_files_match_records(&mut env);
+    assert_saved(&mut env);
+}
+
+#[test]
+fn every_earlier_entry_can_be_rolled_back_with_its_files() {
+    for revision in 1..=8 {
+        let Scenario { mut env, user, .. } = scenario();
+        let plan = planned(&mut env, revision);
+        assert!(plan.blockers.is_empty(), "{revision}: {:?}", plan.blockers);
+        roll_back(&mut env, &plan).unwrap();
+        assert_files_match_records(&mut env);
+        assert_saved(&mut env);
+        // The user-owned file is never touched.
+        assert_eq!(
+            fs::read(env.files().join("u.txt")).unwrap(),
+            b"edited",
+            "{revision}"
+        );
+        assert_eq!(env.recorded(user), Some(digest(b"edited")), "{revision}");
+        assert_eq!(env.history_len(), 11, "{revision}");
+    }
+}
+
+#[test]
+fn blocked_rollbacks_are_refused() {
+    let Scenario { mut env, .. } = scenario();
     // With a file changed outside Text2Create, the plan has a blocker.
     fs::write(env.files().join("g.txt"), b"external").unwrap();
     let plan = planned(&mut env, 3);
@@ -1699,6 +1782,26 @@ fn blocked_rollbacks_and_rollbacks_that_change_files_are_refused() {
 }
 
 #[test]
+fn a_file_too_large_to_keep_blocks_the_rollback() {
+    let mut env = Env::new(); // 1
+    let large = env.add("large.bin", "generated"); // 2
+    let bytes = vec![3_u8; MAX_RETAINED_CONTENT as usize + 1];
+    env.create(large, &bytes).unwrap(); // 3
+    let plan = planned(&mut env, 2);
+    assert_eq!(
+        plan.blockers,
+        [RollbackBlocker::TooLargeToKeep {
+            path: path("large.bin"),
+            size_bytes: bytes.len() as u64
+        }]
+    );
+    assert!(matches!(
+        refused(&mut env, &plan),
+        StoreError::RollbackBlocked(_)
+    ));
+}
+
+#[test]
 fn a_failed_save_changes_nothing_and_the_rollback_can_be_retried() {
     let Scenario { mut env, .. } = scenario();
     let plan = planned(&mut env, 8);
@@ -1712,5 +1815,29 @@ fn a_failed_save_changes_nothing_and_the_rollback_can_be_retried() {
     env.raw().execute_batch("DROP TRIGGER fail;").unwrap();
     roll_back(&mut env, &plan).unwrap();
     assert_eq!(env.history_len(), 11);
+    assert_saved(&mut env);
+
+    // The same with files: they are put back, and the journal is deleted.
+    let Scenario { mut env, .. } = scenario();
+    let plan = planned(&mut env, 3);
+    env.raw()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    let error = refused(&mut env, &plan);
+    assert!(matches!(error, StoreError::Sqlite(_)), "{error}");
+    assert_eq!(env.project().interrupted_rollback().unwrap(), None);
+    // A failing journal leaves everything as it was, too.
+    env.raw()
+        .execute_batch(
+            "DROP TRIGGER fail; CREATE TRIGGER fail BEFORE INSERT ON rollback_journal BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    let error = refused(&mut env, &plan);
+    assert!(matches!(error, StoreError::Sqlite(_)), "{error}");
+    env.raw().execute_batch("DROP TRIGGER fail;").unwrap();
+    roll_back(&mut env, &plan).unwrap();
+    assert_files_match_records(&mut env);
     assert_saved(&mut env);
 }

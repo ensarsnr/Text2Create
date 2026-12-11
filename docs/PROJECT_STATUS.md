@@ -43,7 +43,7 @@ The repository contains documentation, policies, repository tooling, and a minim
 
 1. Complete the remaining Milestone 1 validation item (background task with progress events and cancellation), which is part of the task orchestration work in #25.
 2. Collect feedback on the architecture direction, the Project IR concept, and the MVP scope.
-3. Milestone 2: artifact file storage (#13) is implemented. Change history and rollback (#14) are specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback); the restore logic of the Project IR, history entries for creation, saved change sets, and saved migrations, retained artifact content, rebuilding verified earlier states from the history (states before the last migration are refused with an explicit error), read-only rollback plans, and running an approved rollback of the Project IR (refused while it would change artifact files) are implemented; file restoration with recovery of interrupted rollbacks, the commands, and the history screen are not.
+3. Milestone 2: artifact file storage (#13) is implemented. Change history and rollback (#14) are specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback); the restore logic of the Project IR, history entries for creation, saved change sets, and saved migrations, retained artifact content, rebuilding verified earlier states from the history (states before the last migration are refused with an explicit error), read-only rollback plans, and running an approved rollback of the Project IR and its artifact files, with recovery of interrupted rollbacks, are implemented in the store; the commands and the history screen are not.
 
 ## How to Help Now
 
