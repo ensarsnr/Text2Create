@@ -86,6 +86,8 @@ jobs:
         run: npm audit --audit-level=high
       - name: Type-check
         run: npm run typecheck
+      - name: Run frontend tests
+        run: npm test
       - name: Build
         run: npm run build
 

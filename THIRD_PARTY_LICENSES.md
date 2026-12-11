@@ -66,6 +66,10 @@ Snapshot date: 2026-11-28. Platform: macOS, Apple Silicon (`aarch64-apple-darwin
 | `@types/react` | 19.3.0 | MIT | npm dev | React type definitions |
 | `@types/react-dom` | 19.3.0 | MIT | npm dev | React DOM type definitions |
 | `markdownlint-cli2` | 0.24.2 | MIT | npm dev | Local Markdown linting (same version as the CI action) |
+| `vitest` | 5.1.1 | MIT | npm dev | Frontend test runner |
+| `jsdom` | 31.0.1 | MIT | npm dev | Browser environment for frontend tests |
+| `@testing-library/react` | 16.3.3 | MIT | npm dev | Rendering React components in frontend tests |
+| `@testing-library/dom` | 10.4.2 | MIT | npm dev | DOM queries for frontend tests (peer dependency of `@testing-library/react`) |
 | `tauri` | 2.12.5 | Apache-2.0 OR MIT | Rust runtime | Desktop application framework |
 | `tauri-build` | 2.7.4 | Apache-2.0 OR MIT | Rust build-time | Tauri build script support |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | Rust runtime | Project IR serialization (`text2create-ir`) |
@@ -80,6 +84,8 @@ Snapshot date: 2026-11-28. Platform: macOS, Apple Silicon (`aarch64-apple-darwin
 | SQLite (bundled by `libsqlite3-sys` 0.39.1) | 3.54.1 | Public domain | Rust runtime | Database engine, compiled from source into the application |
 
 The `text2create-ir` dependencies were already part of the dependency tree through Tauri. `rusqlite` adds four packages: `rusqlite`, `libsqlite3-sys` (MIT), `fallible-iterator`, and `fallible-streaming-iterator` (both MIT/Apache-2.0) at runtime, and `pkg-config` and `vcpkg` (both MIT OR Apache-2.0 equivalents) at build time; it also makes `getrandom` 0.4 a runtime dependency. SQLite is in the public domain and requires no license notice. `serde_path_to_error` adds one package; its own dependencies (`itoa`, `serde`) were already present. `rustix` adds two packages, `rustix` and `errno` (MIT OR Apache-2.0); `linux-raw-sys` is only used on Linux. `sha2` adds no package: it and its dependencies (`digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`) were already build-time dependencies of Tauri and are now also linked at runtime.
+
+The frontend test tools (#15) add 62 npm dev packages, all under permissive licenses: MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause, and BlueOak-1.0.0 (`lru-cache`, a permissive license similar to MIT). They are not distributed. The npm dev counts below were updated on 2026-12-03.
 
 The default application icons in `src-tauri/icons/` come from the Tauri project template (Apache-2.0 OR MIT). They are placeholders and must be replaced before a public release.
 
@@ -98,7 +104,7 @@ Counts include direct dependencies and exclude the Text2Create crate itself.
 | Category | Packages | Declared licenses (count) |
 | --- | --- | --- |
 | npm runtime | 5 | MIT (3), Apache-2.0 (1), Apache-2.0 OR MIT (1) |
-| npm dev | 111 | MIT (98), ISC (3), Apache-2.0 OR MIT (2), Apache-2.0 (2), MPL-2.0 (2), BSD-3-Clause (2), PSF-2.0 (1), BSD-2-Clause (1) |
+| npm dev | 173 | MIT (152), Apache-2.0 (5), ISC (4), BSD-2-Clause (3), BSD-3-Clause (3), Apache-2.0 OR MIT (2), MPL-2.0 (2), PSF-2.0 (1), BlueOak-1.0.0 (1) |
 | Rust runtime | 148 | MIT OR Apache-2.0 / Apache-2.0 OR MIT and equivalent spellings (92), MIT (18), Unicode-3.0 (15), multi-license options including Zlib, Unlicense, 0BSD, CC0-1.0, or the LLVM exception (16), BSD-3-Clause (2), BSD-3-Clause/MIT (1), BSD-3-Clause AND MIT (1), Apache-2.0 AND MIT (1), Apache-2.0 (1), MPL-2.0 (1) |
 | Rust build-time | 80 | MIT OR Apache-2.0 / Apache-2.0 OR MIT and equivalent spellings (50), MIT (19), MPL-2.0 (4), Unicode-3.0 (3), other permissive (4) |
 | Rust dev | 0 | — |

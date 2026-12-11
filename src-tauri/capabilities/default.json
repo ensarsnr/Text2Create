@@ -6,6 +6,9 @@
     "main"
   ],
   "permissions": [
-    "allow-greet"
+    "allow-create-project",
+    "allow-list-projects",
+    "allow-open-project",
+    "allow-close-project"
   ]
 }

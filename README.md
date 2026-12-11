@@ -4,7 +4,7 @@ Text2Create is an open-source, AI-powered creation and execution platform. Its g
 
 > [!IMPORTANT]
 > **Project status: Early development — Application Foundation (Milestone 1).**
-> The repository contains a minimal desktop application skeleton (Tauri 2, React, TypeScript, Rust) with a single demo command that verifies frontend-to-Rust communication. **No product features are implemented.** Every capability described below is planned, not implemented. See [Project Status](docs/PROJECT_STATUS.md) for details.
+> The repository contains an early desktop application (Tauri 2, React, TypeScript, Rust) in which projects can be created, opened, browsed, and closed. **No AI, planning, or tool execution features are implemented.** Unless stated otherwise, every capability described below is planned, not implemented. See [Project Status](docs/PROJECT_STATUS.md) for details.
 
 ## Installation
 

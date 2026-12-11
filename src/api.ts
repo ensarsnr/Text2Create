@@ -1,0 +1,154 @@
+// Typed access to the project commands of the Rust core (src-tauri/src/projects.rs).
+// The frontend reads and changes projects only through these commands; it has
+// no file system access of its own.
+
+import { invoke } from "@tauri-apps/api/core";
+
+/** Maximum project name length, in characters (`Text<120>` in Rust). */
+export const MAX_NAME_LENGTH = 120;
+/** Maximum project description length, in characters (`Text<2000>` in Rust). */
+export const MAX_DESCRIPTION_LENGTH = 2000;
+
+export interface RecordProvenance {
+  rev: number;
+  created: string;
+  modified: string;
+}
+
+export type Actor =
+  | { type: "user" }
+  | { type: "model"; provider: string; model: string }
+  | { type: "tool"; name: string; version: string }
+  | { type: "system"; component: string };
+
+export type Activity =
+  | { type: "user_edit" }
+  | { type: "interpretation" }
+  | { type: "task_run"; task: string; run: string }
+  | { type: "import" }
+  | { type: "migration"; from: number; to: number }
+  | { type: "restore"; target: string };
+
+export interface ProvenanceRecord {
+  id: string;
+  /** UTC time, `YYYY-MM-DDTHH:MM:SS.mmmZ`. */
+  at: string;
+  actor: Actor;
+  activity: Activity;
+}
+
+export type RequirementStatus =
+  | { state: "proposed" }
+  | { state: "confirmed"; by: string }
+  | { state: "rejected"; by: string }
+  | { state: "superseded"; replacement: string; by: string };
+
+export type RequirementOrigin =
+  | { type: "user"; quote: string }
+  | { type: "clarification"; question: string; answer: string }
+  | { type: "inferred"; rationale: string };
+
+export interface Requirement {
+  id: string;
+  provenance: RecordProvenance;
+  kind: "functional" | "performance" | "constraint" | "interface" | "safety";
+  priority: "must" | "should" | "could";
+  status: RequirementStatus;
+  title: string;
+  statement: string;
+  origin: RequirementOrigin;
+  acceptance: string[];
+}
+
+export interface ContentRecord {
+  digest: string;
+  size_bytes: number;
+  provenance: string;
+}
+
+export interface Artifact {
+  id: string;
+  provenance: RecordProvenance;
+  kind: string;
+  path: string;
+  ownership: "generated" | "user" | "tool_output";
+  content: ContentRecord | null;
+}
+
+/** The parts of a Project IR document that the frontend shows. */
+export interface ProjectDocument {
+  project: {
+    id: string;
+    provenance: RecordProvenance;
+    name: string;
+    description: string | null;
+  };
+  provenance: ProvenanceRecord[];
+  requirements: Requirement[];
+  artifacts: Artifact[];
+}
+
+export type ArtifactStatus =
+  | "unchanged"
+  | "not_produced"
+  | "missing"
+  | "changed"
+  | "unrecorded"
+  | "unreadable";
+
+/** The state of an artifact file compared with its recorded content. */
+export interface ArtifactCheck {
+  artifact: string;
+  path: string;
+  status: ArtifactStatus;
+  /** The digest of the file as found, for `changed` and `unrecorded`. */
+  digest: string | null;
+  /** Why the file could not be checked, for `unreadable`. */
+  error: string | null;
+}
+
+export interface ProjectView {
+  id: string;
+  document: ProjectDocument;
+  /** Checked when a project is opened; `null` after other commands. */
+  artifacts: ArtifactCheck[] | null;
+}
+
+export interface ProjectListEntry {
+  id: string;
+  name: string;
+  updated_at: string;
+}
+
+export interface ProjectList {
+  /** Most recently updated first. */
+  projects: ProjectListEntry[];
+  /** Project directories that could not be read, with the reason. */
+  unreadable: string[];
+}
+
+export function listProjects(): Promise<ProjectList> {
+  return invoke<ProjectList>("list_projects");
+}
+
+export function createProject(
+  name: string,
+  description: string | null,
+): Promise<ProjectView> {
+  return invoke<ProjectView>("create_project", { name, description });
+}
+
+export function openProject(id: string): Promise<ProjectView> {
+  return invoke<ProjectView>("open_project", { id });
+}
+
+export function closeProject(): Promise<void> {
+  return invoke<void>("close_project");
+}
+
+/** The message of a rejected command. Rust commands reject with a string. */
+export function errorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}

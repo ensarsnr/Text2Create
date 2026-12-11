@@ -41,6 +41,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0016](#adr-0016-project-ir-error-locations-and-versioned-migrations) | Project IR error locations and versioned migrations | Accepted (provisional) |
 | [ADR-0017](#adr-0017-artifact-file-storage) | Artifact file storage | Accepted (provisional) |
 | [ADR-0018](#adr-0018-project-history-and-rollback) | Project history and rollback | Accepted (provisional) |
+| [ADR-0019](#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library) | Frontend component tests with Vitest and React Testing Library | Accepted |
 
 ---
 
@@ -364,6 +365,21 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 **Validation required:** the #14 implementation must show with integration tests that a sequence of changes can be rolled back to every earlier entry and the result validates, that artifact contents and their provenance are restored consistently, that the target state is checked against the digest of the selected entry before `user`-owned artifacts are kept, that the final document with the kept `user`-owned artifacts (also ones the target state does not contain) passes the loading checks and is recorded with its own history entry and digest, and that missing, damaged, or mismatching history, external file changes, and interruptions at every step change nothing or are recovered.
 
 **Consequences:** a schema migration adds the history, content, and journal tables. The project database grows with every change and with retained artifact content, and so does the backup taken before a migration. Rollbacks keep growing the document, because provenance records are never removed. History before #14 is not available, and artifact content recorded before #14 can only be restored while the file still has it.
+
+---
+
+## ADR-0019: Frontend component tests with Vitest and React Testing Library
+
+- **Status:** Accepted
+- **Date:** 2026-12-03
+
+**Context:** The project start screen and workspace ([#15](https://github.com/ensarsnr/Text2Create/issues/15)) are the first frontend views with behavior worth testing, and the issue asks for a frontend test tool to be chosen. The tests must run without the desktop app and without a Rust build.
+
+**Decision:** Test React components with Vitest in a jsdom environment and React Testing Library, which queries the rendered page by role, label, and text. Vitest reuses the Vite configuration (ADR-0012). Tauri commands are replaced in tests with `mockIPC` from `@tauri-apps/api/mocks`, so the tests check the command names and arguments that the frontend sends. `@testing-library/user-event` and `@testing-library/jest-dom` are not used, to keep dependencies to a minimum. Tests run with `npm test` and in CI.
+
+**Alternatives considered:** Jest, which needs a separate TypeScript and module transform next to Vite; happy-dom instead of jsdom, which is faster but less complete; end-to-end tests of the desktop app with WebDriver, which remain open for later milestones and do not replace component tests.
+
+**Consequences:** Adds four npm development dependencies and their transitive packages, none of which are distributed (see [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)). Behavior of the real Rust commands is covered by the Rust tests, not by the component tests.
 
 ---
 
