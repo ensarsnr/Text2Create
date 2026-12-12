@@ -3587,6 +3587,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "text2create-ai"
+version = "0.1.0"
+dependencies = [
+ "futures-core",
+ "serde",
+ "serde_json",
+ "text2create-ai",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "text2create-ir"
 version = "0.1.0"
 dependencies = [

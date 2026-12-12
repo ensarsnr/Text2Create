@@ -9,7 +9,7 @@
 | 0 | Repository Foundation | Done |
 | 1 | Application Foundation | In progress |
 | 2 | Project Core and Project IR | In progress |
-| 3 | AI Provider Layer | Planned |
+| 3 | AI Provider Layer | In progress |
 | 4 | Task Orchestration and Execution | Planned |
 | 5 | First Engineering Workflow | Planned |
 | 6 | Validation and Reliability | Planned |
