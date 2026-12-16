@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-roll-back-project"
+description = "Enables the roll_back_project command without any pre-configured scope."
+commands.allow = ["roll_back_project"]
+
+[[permission]]
+identifier = "deny-roll-back-project"
+description = "Denies the roll_back_project command without any pre-configured scope."
+commands.deny = ["roll_back_project"]

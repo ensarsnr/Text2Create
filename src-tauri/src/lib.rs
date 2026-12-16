@@ -46,6 +46,11 @@ pub fn run() {
             projects::open_project,
             projects::apply_project_changes,
             projects::close_project,
+            projects::project_history,
+            projects::plan_project_rollback,
+            projects::roll_back_project,
+            projects::cancel_project_rollback,
+            projects::recover_project_rollback,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");
