@@ -1,12 +1,12 @@
 # Project Status
 
-**Stage:** Early development — Project Core and Project IR (Milestone 2); one Application Foundation item (Milestone 1) remains open
+**Stage:** Early development — Project Core and Project IR (Milestone 2) and the AI Provider Layer (Milestone 3); one Application Foundation item (Milestone 1) remains open
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-13
 
 ## Summary
 
-The repository contains documentation, policies, repository tooling, and a minimal desktop application skeleton. The skeleton validates the technology direction. The first user-facing screens exist: users can create, open, browse, and close projects (#15). No AI, planning, or tool execution features are implemented.
+The repository contains documentation, policies, repository tooling, and a minimal desktop application skeleton. The skeleton validates the technology direction. The first user-facing screens exist: users can create, open, browse, and close projects (#15). The provider-neutral AI interface exists as a library (#16), but no AI, planning, or tool execution features are implemented.
 
 ## What Exists
 
@@ -18,6 +18,7 @@ The repository contains documentation, policies, repository tooling, and a minim
 - A history panel in the project workspace (#14): it lists the changes of a project, newest first, with their time, actor, activity, and operations, and marks the current state and states before a migration as not restorable. Reviewing a rollback shows its plan (records and files that change, return, or are removed, the user's own files that are kept, that actions outside the project are not undone, and anything that blocks it); the rollback runs only when the user approves that plan, and cancelling the review discards it. A rollback that was interrupted is shown when the project is opened, and the project cannot be changed until the user returns its files to their recorded content; a file changed outside Text2Create or unreadable must first be fixed by the user
 - CI checks for the frontend (type-check, component tests, build, `npm audit`, registry signature verification) and the desktop app on macOS (formatting, Clippy, tests, release bundle build)
 - A Project IR v1 library crate (`src-tauri/crates/text2create-ir`) without a Tauri dependency: data model, strict JSON loading, version checks, invariants, a domain codec interface, canonical serialization, committed fixtures, and a write path that applies typed change sets atomically and creates their provenance. CI verifies that it does not depend on Tauri.
+- A provider-neutral AI interface crate (`src-tauri/crates/text2create-ai`, #16, [ADR-0020](DECISIONS.md#adr-0020-ai-provider-interface-and-http-transport)) without a Tauri dependency: requests with structured output, streamed events, model capability descriptors checked before a request is sent, an error model, time limits and cancellation, and a scripted fake provider for tests. It has no provider adapters, and the application does not use it yet
 
 - Project documentation describing vision, scope, and the proposed architecture
 - A decision log separating accepted, provisional, and proposed decisions
@@ -34,7 +35,7 @@ The repository contains documentation, policies, repository tooling, and a minim
 | Product features | Not started |
 | Project IR | v1 specified ([Project IR](PROJECT_IR.md)); model, strict loading with error locations, invariants, canonical serialization, the write path (#43), and versioned migrations (#11; no format migrations are needed yet, and the application does not migrate projects until the approval flow #26 exists) implemented in the `text2create-ir` crate with tests; persistence (#12) and artifact file storage (#13) implemented in the `text2create-store` crate; persistence is exposed as Tauri commands; the frontend may create, list, open, and close projects (#15), but not apply changes. Opening a project reports artifact files changed outside Text2Create; no command writes artifact files yet |
 | Local database (SQLite) | One database per project for the Project IR ([ADR-0015](DECISIONS.md#adr-0015-sqlite-library-schema-migrations-and-project-layout)), its change history, and retained artifact content ([ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback)); no task history or settings yet |
-| AI provider integrations | Not started |
+| AI provider integrations | Provider interface implemented (#16); no adapters (#18, #19), key storage (#17), or AI features yet |
 | Engineering tool integrations (KiCad, ngspice, Arduino CLI, ESP-IDF) | Not started; candidates only |
 | Frontend tests | Component tests with Vitest and React Testing Library for the start screen and the project workspace ([ADR-0019](DECISIONS.md#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library)); no end-to-end tests of the desktop app |
 | Releases, code signing, notarization | None |

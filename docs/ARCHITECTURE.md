@@ -99,7 +99,7 @@ The Project IR is the structured, durable representation of a project: its requi
 
 The IR is a single logical document defined by Rust types, independent of how it is stored. Domain-specific content is handled by compiled-in, versioned domain codecs, and loading rejects any data it cannot fully validate, reporting its location as a JSON Pointer. Documents from older format or domain versions are migrated only with the user's approval and after a backup; until the approval flow (#26) exists, the application does not open them ([ADR-0016](DECISIONS.md#adr-0016-project-ir-error-locations-and-versioned-migrations)). The v1 model is specified in [PROJECT_IR.md](PROJECT_IR.md). The `text2create-ir` crate (`src-tauri/crates/text2create-ir`, no Tauri dependency) implements the model, strict loading, invariants, canonical serialization, the write path (validated change sets with provenance created by the core), and the restore of earlier states ([ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback)). Projects are persisted by `text2create-store` (ADR-0015). See [ADR-0008](DECISIONS.md#adr-0008-structured-project-state-through-a-project-ir) and [ADR-0014](DECISIONS.md#adr-0014-project-ir-schema-definition-domain-extensions-and-strict-loading).
 
-### AI Provider Adapter Layer (Direction, design is a Proposal)
+### AI Provider Adapter Layer
 
 All AI access goes through a provider-neutral interface implemented by adapters:
 
@@ -113,7 +113,9 @@ Expected responsibilities:
 - Handling errors, timeouts, rate limits, and cancellation
 - Keeping API keys out of the frontend and out of logs
 
-**Open:** how to handle capability differences between providers, whether to use existing Rust SDKs or direct HTTP clients, and how to evaluate output quality across providers.
+The interface is specified in [ADR-0020](DECISIONS.md#adr-0020-ai-provider-interface-and-http-transport) and implemented by the `text2create-ai` crate (`src-tauri/crates/text2create-ai`, no Tauri dependency): an object-safe `Provider` trait that answers chat requests with a stream of events, static capability descriptors that are checked before a request is sent, one error model, time limits and cancellation applied by the caller, strict parsing of structured output, and a scripted fake provider for tests. Adapters call provider HTTP APIs directly rather than through SDKs. No adapter exists yet (#18, #19), and the application does not use the crate yet.
+
+**Open:** how to evaluate output quality across providers.
 
 ### Task Orchestration (Proposal)
 

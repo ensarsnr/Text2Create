@@ -42,6 +42,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0017](#adr-0017-artifact-file-storage) | Artifact file storage | Accepted (provisional) |
 | [ADR-0018](#adr-0018-project-history-and-rollback) | Project history and rollback | Accepted (provisional) |
 | [ADR-0019](#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library) | Frontend component tests with Vitest and React Testing Library | Accepted |
+| [ADR-0020](#adr-0020-ai-provider-interface-and-http-transport) | AI provider interface and HTTP transport | Accepted (provisional) |
 
 ---
 
@@ -140,7 +141,7 @@ This log records architecture and project decisions using lightweight Architectu
 
 **Decision:** Access AI models through a provider-neutral adapter interface supporting cloud providers (OpenAI, Anthropic, Google Gemini, and OpenAI-compatible APIs) and local models via Ollama.
 
-**Open:** the interface shape, handling of capability differences (tool calling, structured output, context size), and whether to use provider SDKs or direct HTTP clients.
+**Open:** resolved by [ADR-0020](#adr-0020-ai-provider-interface-and-http-transport) (interface shape, capability differences, and HTTP transport).
 
 **Consequences:** More work than a single integration, but no lock-in. The core must not depend on provider-specific behavior.
 
@@ -383,6 +384,34 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 ---
 
+## ADR-0020: AI provider interface and HTTP transport
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-13
+
+**Context:** ADR-0007 decided that all AI access goes through a provider-neutral adapter layer, but left open the shape of the interface, how capability differences are handled, and whether adapters use provider SDKs or plain HTTP ([#16](https://github.com/ensarsnr/Text2Create/issues/16)). The first adapters (OpenAI #18, Ollama #19) and the first AI feature (requirement understanding #20) need this interface. Model output is untrusted input, API keys must never reach the frontend, logs, or prompts, and agent or orchestration frameworks are not adopted without a separate research issue.
+
+**Decision:**
+
+- **A separate crate.** The interface is the `text2create-ai` crate in the Rust workspace, without Tauri, Project IR, or HTTP dependencies. Only the Rust core calls providers; the frontend never sees API keys or provider requests.
+- **One object-safe `Provider` trait.** An adapter reports its name and a static list of model descriptors, and answers a chat request by returning a stream of events (`TextDelta`, then `Finished` with the finish reason and token usage). Streaming is the only call shape: a model without streaming yields its whole text as one delta. The trait has no `async fn`, so the application can hold providers as `Box<dyn Provider>` without a macro crate. Nothing is sent before the stream is first polled, and dropping the stream aborts the request.
+- **Requests** have a model identifier, optional system instructions, the conversation (user and assistant messages, ending with the user's), the output form (text, or JSON with a name and a JSON schema), and an output token limit. Tool requests are not part of the interface yet; they are added with their first user.
+- **Capability descriptors make differences explicit.** Each model declares its context size, output token limit, structured output support (none, valid JSON only, or schema-constrained), tool calling, and streaming. Before anything is sent, a request is refused with a clear error if the model is unknown, the output limit is out of range, or the model lacks a capability the request needs: JSON output needs at least valid-JSON support, and a request can require schema enforcement. Callers choose models by their capabilities instead of the interface reducing every provider to the lowest common denominator.
+- **Output is validated in every case.** Schema-constrained output is still parsed strictly into a Rust type (with unknown fields denied), output that was cut off at its token limit or refused is rejected, and the result is validated again like any other input before it is used (for project changes, by the Project IR). A stream that sends far more text than its token limit allows is stopped.
+- **Time limits and cancellation are applied once, by the caller, not by each adapter.** A request has a total limit and an idle limit (the longest time without an event, including the first one), and a cancellation handle that stops it immediately. The handle is a small type on Tokio's `Notify`, so `tokio-util` is not needed.
+- **One error model:** authentication, rate limit (with the requested delay), timeout, cancellation, invalid output, refusal, provider unavailable, invalid request, unknown model, and unsupported capability. Rate limits, timeouts, and unavailability are marked as retryable; retries are left to the caller. Error messages are written by the adapter and never contain API keys, request headers, or response bodies verbatim.
+- **Direct HTTP instead of provider SDKs.** Adapters call the providers' HTTP APIs through one shared asynchronous HTTP client and parse their streaming responses themselves. The client is chosen with the first adapter (#18). Rust SDKs for these providers are mostly community-maintained, differ in coverage and release cadence, and each brings its own HTTP stack, error types, and logging, which would make it harder to map errors consistently and to keep keys out of logs. OpenAI-compatible endpoints let one adapter serve several providers and local servers.
+- **The runtime is Tokio**, which Tauri already uses.
+- **A scripted test double.** The crate's `fake` feature provides a fake provider that answers with scripted events, errors, waits, and hangs, records the requests it receives, and counts responses that were not dropped. Tests use paused Tokio time, so time limits are tested deterministically.
+
+**Alternatives considered:** `async fn` in the trait, which is not object safe without the `async-trait` macro crate; separate methods for complete and streamed responses, which every adapter would implement twice; a blocking interface on threads, which does not fit Tauri's asynchronous commands; provider SDKs (see above); time limits in each adapter, which would differ between adapters; a dynamic model registry, which is not needed yet (static descriptors are enough); and agent frameworks, which are out of scope.
+
+**Validation required:** the OpenAI (#18) and Ollama (#19) adapters implement the trait without changes to it, with streaming, structured output, and errors mapped as specified, and requests are aborted when their stream is dropped. If an adapter needs a change, this ADR is updated.
+
+**Consequences:** Adds `futures-core` (one package without dependencies) and Tokio's `time` feature to the workspace; the application does not link the crate until the first adapter uses it. Every adapter must parse its provider's streaming format itself. Structured output is only available from models that declare it.
+
+---
+
 ## Open Questions
 
 These questions do not yet have ADRs. They should be resolved through discussion or prototypes, then recorded as ADRs.
@@ -391,7 +420,6 @@ These questions do not yet have ADRs. They should be resolved through discussion
 | --- | --- | --- |
 | Frontend tooling | Which state management and component library? (Build tool decided in ADR-0012.) | 1–2 |
 | Secrets | macOS Keychain integration approach | 3 |
-| Provider interface | How to handle capability differences across providers? | 3 |
 | Sandboxing | What isolation is practical for tool execution on macOS? | 4 |
 | Approval UX | Per action, per plan, or per session approvals? | 4 |
 | First workflow | Which concrete electronics or embedded workflow is the first end-to-end target? | 5 |

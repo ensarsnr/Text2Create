@@ -1,0 +1,33 @@
+[package]
+name = "text2create-ai"
+version = "0.1.0"
+description = "Provider-neutral AI model interface for Text2Create"
+authors = ["The Text2Create Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/ensarsnr/Text2Create"
+publish = false
+edition = "2024"
+rust-version = "1.90"
+
+# This crate must not depend on Tauri (ADR-0020). CI verifies this.
+[dependencies]
+# The `Stream` trait of the event streams that providers return.
+futures-core = "0.3.34"
+serde = "1.0.229"
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+# Timers for the time limits of a request and `Notify` for cancellation.
+# Tauri already runs on Tokio.
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
+
+[features]
+# The scripted test double `fake::FakeProvider`, for tests of callers.
+fake = []
+
+[dev-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+# The integration tests use the test double of this crate.
+text2create-ai = { path = ".", features = ["fake"] }
+# A current-thread runtime with paused time, so that time limits are tested
+# deterministically.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "test-util"] }
