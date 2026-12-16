@@ -29,3 +29,6 @@ text2create-store = { path = "crates/text2create-store" }
 
 [dev-dependencies]
 serde_json = "1.0.154"
+# Writes a rollback journal directly in a test. The same version and
+# features as `text2create-store`, so no package is added.
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }

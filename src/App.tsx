@@ -19,7 +19,13 @@ export default function App() {
     );
   }
   if (project) {
-    return <ProjectWorkspace project={project} onClosed={() => setProject(null)} />;
+    return (
+      <ProjectWorkspace
+        project={project}
+        onChanged={setProject}
+        onClosed={() => setProject(null)}
+      />
+    );
   }
   return <StartScreen onOpen={setProject} />;
 }

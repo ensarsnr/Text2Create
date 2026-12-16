@@ -11,9 +11,11 @@ import type {
   Artifact,
   ArtifactCheck,
   ArtifactStatus,
+  History,
   ProjectList,
   ProjectView,
   ProvenanceRecord,
+  RollbackPlan,
 } from "./api";
 
 type Handler = (args: InvokeArgs | undefined) => unknown;
@@ -116,6 +118,7 @@ function projectView(): ProjectView {
       artifacts,
     },
     artifacts: checks,
+    interrupted_rollback: null,
   };
 }
 
@@ -434,4 +437,287 @@ it("explains that projects are only available in the desktop app", () => {
   render(<App />);
   expect(screen.getByRole("alert").textContent).toContain("desktop app");
   expect(calls).toHaveLength(0);
+});
+
+describe("history and rollbacks", () => {
+  const RESTORED = `prv_${uuid(13)}`;
+  const MIGRATED = `prv_${uuid(14)}`;
+  const record = (id: string, activity: ProvenanceRecord["activity"]): ProvenanceRecord => ({
+    id,
+    at: "2026-12-01T08:05:00.000Z",
+    actor: { type: "user" },
+    activity,
+  });
+  const history: History = {
+    entries: [
+      {
+        revision: 5,
+        provenance: record(EDITED, { type: "user_edit" }),
+        operations: [{ op: "set_project_info", name: "Fan controller", description: null }],
+        not_restorable: "current",
+      },
+      {
+        revision: 4,
+        provenance: record(RESTORED, { type: "restore", target: CREATED }),
+        operations: [],
+        not_restorable: null,
+      },
+      {
+        revision: 3,
+        provenance: record(WRITTEN, { type: "user_edit" }),
+        operations: [{ op: "record_artifact_content" }, { op: "add_requirement" }],
+        not_restorable: null,
+      },
+      {
+        revision: 2,
+        provenance: record(MIGRATED, { type: "migration", from: 1, to: 2 }),
+        operations: [],
+        not_restorable: null,
+      },
+      {
+        revision: 1,
+        provenance: record(CREATED, { type: "user_edit" }),
+        operations: [],
+        not_restorable: "before_migration",
+      },
+    ],
+  };
+  const changedFile = artifact(3, "docs/changed.md", true);
+  const plan = (blockers: string[] = []): RollbackPlan => ({
+    target_revision: 3,
+    current_revision: 5,
+    parts: ["project"],
+    changed: [`req_${uuid(50)}`],
+    removed: [changedFile.id],
+    returning: [`req_${uuid(51)}`],
+    kept: [{ artifact: `art_${uuid(103)}`, target: "absent" }],
+    files: [
+      { artifact: `art_${uuid(102)}`, path: "docs/missing.md", action: "replace" },
+      { artifact: changedFile.id, path: "docs/changed.md", action: "remove" },
+    ],
+    irreversible_actions: "not_recorded",
+    blockers,
+  });
+
+  async function showHistory() {
+    await openFanController();
+    fireEvent.click(screen.getByRole("button", { name: "Show history" }));
+    await screen.findByRole("listitem", { name: "Change 5" });
+  }
+
+  it("lists the history on request and marks what cannot be restored", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      project_history: () => history,
+    });
+    render(<App />);
+    await openFanController();
+    expect(calls.some((c) => c.cmd === "project_history")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Show history" }));
+    await screen.findByRole("listitem", { name: "Change 5" });
+
+    const current = screen.getByRole("listitem", { name: "Change 5" });
+    expect(within(current).getByRole("heading").textContent).toBe(
+      "Changed the project name or description",
+    );
+    expect(within(current).getByText("Current state")).toBeTruthy();
+    expect(within(current).queryByRole("button")).toBeNull();
+    const restored = screen.getByRole("listitem", { name: "Change 4" });
+    expect(within(restored).getByRole("heading").textContent).toBe(
+      "Rolled back to an earlier state",
+    );
+    const several = screen.getByRole("listitem", { name: "Change 3" });
+    expect(within(several).getByRole("heading").textContent).toBe("2 changes");
+    expect(within(several).getByText("Wrote a file")).toBeTruthy();
+    expect(within(several).getByText("Added a requirement")).toBeTruthy();
+    const migrated = screen.getByRole("listitem", { name: "Change 2" });
+    expect(within(migrated).getByRole("heading").textContent).toBe(
+      "Migrated to a newer project format",
+    );
+    const created = screen.getByRole("listitem", { name: "Change 1" });
+    expect(within(created).getByRole("heading").textContent).toBe("Created the project");
+    expect(within(created).getByText(/cannot be restored/)).toBeTruthy();
+    expect(within(created).queryByRole("button")).toBeNull();
+  });
+
+  it("runs a rollback only after the user approves the plan", async () => {
+    const rolledBack = { ...projectView(), artifacts: [] };
+    rolledBack.document = { ...rolledBack.document, artifacts: [] };
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      project_history: () => history,
+      plan_project_rollback: () => plan(),
+      roll_back_project: () => rolledBack,
+    });
+    render(<App />);
+    await showHistory();
+    fireEvent.click(
+      within(screen.getByRole("listitem", { name: "Change 3" })).getByRole("button", {
+        name: "Review rollback to this state",
+      }),
+    );
+    const review = await screen.findByRole("region", {
+      name: "Rollback to the state after change 3",
+    });
+    expect(calls.at(-1)).toEqual({ cmd: "plan_project_rollback", args: { revision: 3 } });
+    const text = review.textContent ?? "";
+    expect(text).toContain("The project name or description changes.");
+    expect(text).toContain("Requirement “Measure temperature”");
+    expect(text).toContain(`req_${uuid(51)}`);
+    expect(text).toContain("docs/missing.md: Restored to its earlier content");
+    expect(text).toContain("docs/changed.md: Removed");
+    expect(text).toContain("Your own files, which are kept as they are");
+    expect(text).toContain("are not undone by a rollback");
+    expect(calls.some((c) => c.cmd === "roll_back_project")).toBe(false);
+
+    fireEvent.click(within(review).getByRole("button", { name: "Roll back" }));
+    await screen.findByText(/was rolled back to the state after change 3/);
+    expect(calls.find((c) => c.cmd === "roll_back_project")?.args).toEqual({
+      targetRevision: 3,
+      currentRevision: 5,
+    });
+    // The workspace shows the project after the rollback, and the history is
+    // loaded again.
+    expect(screen.queryByRole("listitem", { name: "docs/changed.md" })).toBeNull();
+    expect(calls.filter((c) => c.cmd === "project_history")).toHaveLength(2);
+    expect(screen.queryByRole("region", { name: /Rollback to/ })).toBeNull();
+  });
+
+  it("does not offer to approve a blocked plan, and cancelling runs nothing", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      project_history: () => history,
+      plan_project_rollback: () => plan(["`g.txt` was changed outside Text2Create"]),
+      cancel_project_rollback: () => null,
+    });
+    render(<App />);
+    await showHistory();
+    fireEvent.click(
+      within(screen.getByRole("listitem", { name: "Change 4" })).getByRole("button", {
+        name: "Review rollback to this state",
+      }),
+    );
+    const review = await screen.findByRole("region", { name: /Rollback to/ });
+    const approve = within(review).getByRole<HTMLButtonElement>("button", { name: "Roll back" });
+    expect(approve.disabled).toBe(true);
+    expect(within(review).getByRole("alert").textContent).toContain(
+      "`g.txt` was changed outside Text2Create",
+    );
+    fireEvent.click(within(review).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: /Rollback to/ })).toBeNull());
+    // The reviewed plan is forgotten by the backend too.
+    expect(calls.at(-1)?.cmd).toBe("cancel_project_rollback");
+    expect(calls.some((c) => c.cmd === "roll_back_project")).toBe(false);
+  });
+
+  it("shows when cancelling a review fails and keeps the plan", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      project_history: () => history,
+      plan_project_rollback: () => plan(),
+      cancel_project_rollback: () => {
+        throw "The project service is unavailable.";
+      },
+    });
+    render(<App />);
+    await showHistory();
+    fireEvent.click(
+      within(screen.getByRole("listitem", { name: "Change 3" })).getByRole("button", {
+        name: "Review rollback to this state",
+      }),
+    );
+    const review = await screen.findByRole("region", { name: /Rollback to/ });
+    fireEvent.click(within(review).getByRole("button", { name: "Cancel" }));
+    const alert = await screen.findByText(/review could not be cancelled/);
+    expect(alert.textContent).toContain("The project service is unavailable.");
+    expect(screen.getByRole("region", { name: /Rollback to/ })).toBeTruthy();
+    expect(calls.some((c) => c.cmd === "roll_back_project")).toBe(false);
+  });
+
+  it("shows why a rollback failed and keeps the project", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      project_history: () => history,
+      plan_project_rollback: () => plan(),
+      roll_back_project: () => {
+        throw "The project or one of its files changed after you reviewed the rollback. Review it again.";
+      },
+    });
+    render(<App />);
+    await showHistory();
+    fireEvent.click(
+      within(screen.getByRole("listitem", { name: "Change 3" })).getByRole("button", {
+        name: "Review rollback to this state",
+      }),
+    );
+    const review = await screen.findByRole("region", { name: /Rollback to/ });
+    fireEvent.click(within(review).getByRole("button", { name: "Roll back" }));
+    const alert = await screen.findByText(/was not rolled back/);
+    expect(alert.textContent).toContain("Review it again.");
+    expect(screen.getByRole("listitem", { name: "docs/changed.md" })).toBeTruthy();
+  });
+
+  it("asks to return the files of an interrupted rollback before anything else", async () => {
+    const interrupted: ProjectView = {
+      ...projectView(),
+      interrupted_rollback: [
+        { path: "docs/changed.md", before: digest("a"), after: null, found: "after" },
+        { path: "docs/missing.md", before: digest("a"), after: digest("c"), found: "before" },
+      ],
+    };
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => interrupted,
+      recover_project_rollback: () => projectView(),
+    });
+    render(<App />);
+    await openFanController();
+    const banner = screen.getByRole("alert", { name: "A rollback was interrupted" });
+    expect(banner.textContent).toContain("docs/changed.md: was changed by the rollback");
+    expect(banner.textContent).toContain("docs/missing.md: has its recorded content");
+    expect(screen.queryByRole("button", { name: "Show history" })).toBeNull();
+
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Return the files to their recorded content" }),
+    );
+    await screen.findByRole("button", { name: "Show history" });
+    expect(calls.at(-1)?.cmd).toBe("recover_project_rollback");
+    expect(screen.queryByRole("alert", { name: "A rollback was interrupted" })).toBeNull();
+  });
+
+  it("does not offer recovery while a file has content Text2Create cannot return", async () => {
+    const interrupted: ProjectView = {
+      ...projectView(),
+      interrupted_rollback: [
+        { path: "docs/changed.md", before: digest("a"), after: null, found: "other" },
+        { path: "docs/new.md", before: null, after: digest("c"), found: "unreadable" },
+        { path: "docs/missing.md", before: digest("a"), after: digest("c"), found: "after" },
+      ],
+    };
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => interrupted,
+      recover_project_rollback: () => projectView(),
+    });
+    render(<App />);
+    await openFanController();
+    const banner = screen.getByRole("alert", { name: "A rollback was interrupted" });
+    const recover = within(banner).getByRole<HTMLButtonElement>("button", {
+      name: "Return the files to their recorded content",
+    });
+    expect(recover.disabled).toBe(true);
+    const text = banner.textContent ?? "";
+    expect(text).toContain("Text2Create cannot return these files");
+    expect(text).toContain("docs/changed.md: return it to the content it had before the rollback");
+    expect(text).toContain("docs/new.md: remove it, because it did not exist before the rollback");
+    expect(text).not.toContain("docs/missing.md: return it");
+    expect(text).toContain("close the project and open it again");
+    fireEvent.click(recover);
+    expect(calls.some((c) => c.cmd === "recover_project_rollback")).toBe(false);
+  });
 });

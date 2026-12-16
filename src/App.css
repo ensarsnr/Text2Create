@@ -583,3 +583,23 @@ textarea:focus-visible {
     gap: 0;
   }
 }
+
+/* Rollback review (HistoryPanel) */
+.plan {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+
+.plan h3 {
+  margin-top: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
