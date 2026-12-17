@@ -19,6 +19,8 @@ fn main() {
             "save_provider_key",
             "remove_provider_key",
             "select_model",
+            "run_ai_request",
+            "cancel_ai_request",
         ]),
     ))
     .expect("failed to run tauri-build");

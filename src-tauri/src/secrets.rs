@@ -128,8 +128,8 @@ impl fmt::Display for StoreFailure {
 pub trait SecretStore: Send {
     /// Saves a key, replacing an existing one.
     fn save(&self, account: &str, key: &ApiKey) -> Result<(), StoreFailure>;
-    /// Reads a key. Used by provider adapters (#18); no command returns it.
-    #[allow(dead_code)]
+    /// Reads a key, only to create a provider's adapter; no command returns
+    /// it.
     fn load(&self, account: &str) -> Result<Option<ApiKey>, StoreFailure>;
     /// Whether a key is stored, without reading it.
     fn contains(&self, account: &str) -> Result<bool, StoreFailure>;

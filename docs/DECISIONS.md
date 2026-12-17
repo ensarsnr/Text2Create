@@ -44,6 +44,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0019](#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library) | Frontend component tests with Vitest and React Testing Library | Accepted |
 | [ADR-0020](#adr-0020-ai-provider-interface-and-http-transport) | AI provider interface and HTTP transport | Accepted (provisional) |
 | [ADR-0021](#adr-0021-api-keys-in-the-macos-keychain) | API keys in the macOS Keychain | Accepted (provisional) |
+| [ADR-0023](#adr-0023-ai-application-service-and-ai-request-commands) | AI application service and AI request commands | Accepted (provisional) |
 
 ---
 
@@ -446,6 +447,40 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - The application now links `text2create-ai` for its model descriptors, which adds `futures-core`.
 - The Keychain grants access to the program that created an item. Unsigned development builds change with every build, so macOS may ask the user to allow access to a stored key after a rebuild.
 - Keys are not shared between macOS user accounts or machines.
+
+## ADR-0023: AI application service and AI request commands
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-17
+
+**Context:** ADR-0020 defines how adapters answer requests and how a request is run with time limits and cancellation; ADR-0021 stores API keys in the Keychain, without caching, and keeps the user's model choice. The AI features (#20 to #24) need one way to send a request to whichever model the user chose, without provider-specific code, and the provider adapters (OpenAI #18, Ollama #19) need a place to plug in without changes to the application. The frontend needs to send requests and receive streamed text without seeing keys or provider details. (ADR-0022 is used by the OpenAI adapter, #18.)
+
+**Decision:**
+
+- **A service module in `text2create-ai`**, not a new crate, and still without a Tauri dependency. The application registers each provider in a `Registry` with an identifier, a name, the model descriptors of its adapter, whether it needs an API key, and a function that creates the adapter. A new adapter is added by registering it; the service and the commands do not change.
+- **Three steps.** `prepare` finds the provider and model and validates the request: at least one message, at most 256, no empty message, at most 1 MiB of instructions, messages, and schema together, a structured output name of 1 to 64 letters, digits, `_`, or `-`, and the capability check of ADR-0020. A request without an output limit gets 4,096 tokens, or the model's limit if it is lower. `connect` creates the adapter, with the key only for providers that need one. `run` runs the request with ADR-0020's `run`. Invalid requests are refused before the Keychain is asked for a key, and nothing is sent before `run`.
+- **Keys are read per request.** The application core reads the key from the Keychain just before `connect` and drops it right after, so removing a key takes effect for the next request. A provider that needs a key and has none fails with a "not configured" error, and its adapter is not created.
+- **No retries and no tools.** A request is sent once; errors say whether a later retry may succeed and how long the provider asked to wait, and the caller decides. Model output is returned as data: the service executes nothing, has no access to projects, and grants no permissions. Features that turn output into project changes go through the Project IR's validation and the user's approval like any other change.
+- **Structured output is parsed as JSON**, and output that was cut off, refused, or is not JSON fails. The service does not validate it against the schema; each feature parses it into its own Rust types (with unknown fields denied) and validates it before use (ADR-0020). Text that was cut off or refused is returned with its finish reason.
+- **One error model for the application:** the kinds of the provider errors plus "not configured", each with a stable identifier (such as `rate_limited`), a message for the user, whether it is retryable, and the requested delay. Messages are the adapters' safe messages (ADR-0020) and repeat neither keys nor unknown provider identifiers.
+- **Two commands.** `run_ai_request` takes a request identifier from the frontend, the request (instructions, conversation, output form, and output limit), and a Tauri channel. The request names no provider or model: it uses the model chosen in the AI settings, so choosing a model and running a request stay separate. The channel receives a `started` event with the provider and model, then the text as it arrives; the command returns the complete result or a failure with its kind. `cancel_ai_request` cancels a running request by its identifier. At most four requests run at once, an identifier can be used by one running request at a time, and a request whose channel can no longer be delivered (the frontend is gone) is cancelled. The commands use ADR-0020's default limits: ten minutes in total and two minutes without an event.
+
+**Alternatives considered:**
+
+- A separate service crate, which would add a crate for a few hundred lines that depend only on `text2create-ai`.
+- Keeping adapters or keys in memory between requests, which would let a removed key be used until the application restarts (ADR-0021 requires removal to take effect at once).
+- Tauri events instead of a channel. Events are global and can be received by any listener; a channel belongs to one command call and delivers its messages in order.
+- Letting each request name its provider and model, which mixes the model choice into every feature.
+- A JSON Schema validation crate, which adds dependencies while features must still parse the output into their own types.
+- Automatic retries, which can repeat costs and hide rate limits from the user.
+
+**Validation required:** the OpenAI adapter (#18) and the Ollama adapter (#19) are registered without changes to the service or the commands, and the first AI feature (#20) uses the service. Until the OpenAI adapter is merged, OpenAI is registered without models, so no request can reach a real provider.
+
+**Consequences:**
+
+- No new dependencies: the channel is part of Tauri, and the application's tests use the fake provider of `text2create-ai`.
+- The main window may call `run_ai_request` and `cancel_ai_request`. The frontend can send any request text with the user's key; each request costs what the provider charges, so features must make clear when they send one. The size and concurrency limits bound a single request, not the total cost.
+- The application has no logging; the commands write no request, response, or key anywhere.
 
 ---
 

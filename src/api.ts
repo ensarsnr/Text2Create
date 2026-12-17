@@ -2,7 +2,7 @@
 // The frontend reads and changes projects only through these commands; it has
 // no file system access of its own.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 /** Maximum project name length, in characters (`Text<120>` in Rust). */
 export const MAX_NAME_LENGTH = 120;
@@ -284,9 +284,110 @@ export function selectModel(provider: string, model: string): Promise<AiSettings
   return invoke<AiSettings>("select_model", { provider, model });
 }
 
-/** The message of a rejected command. Rust commands reject with a string. */
+// AI requests (ADR-0023). The core answers with the model chosen in the AI
+// settings; the request names no provider or model, and no key or provider
+// message reaches the frontend.
+
+export interface AiMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export type AiOutput =
+  | { type: "text" }
+  | {
+      type: "json";
+      /** 1 to 64 letters, digits, `_`, or `-`. */
+      name: string;
+      /** A JSON schema object. */
+      schema: Record<string, unknown>;
+      /** Whether the model must be constrained to the schema. */
+      require_schema: boolean;
+    };
+
+export interface AiRequest {
+  system: string | null;
+  /** Oldest first, ending with the user's message. */
+  messages: AiMessage[];
+  output: AiOutput;
+  /** `null` for the default limit. */
+  max_output_tokens: number | null;
+}
+
+/** An event of a running request. */
+export type AiEvent =
+  | { type: "started"; provider: string; model: string }
+  | { type: "text"; delta: string };
+
+export interface AiResult {
+  provider: string;
+  model: string;
+  text: string;
+  /** The parsed output of a JSON request. It is untrusted input. */
+  json: unknown;
+  finish: "completed" | "output_limit" | "refused";
+  usage: { input_tokens: number; output_tokens: number } | null;
+}
+
+export type AiFailureKind =
+  | "not_configured"
+  | "key_store"
+  | "busy"
+  | "authentication"
+  | "rate_limited"
+  | "timed_out"
+  | "cancelled"
+  | "invalid_output"
+  | "refused"
+  | "unavailable"
+  | "invalid_request"
+  | "unknown_model"
+  | "unsupported";
+
+/** Why an AI request failed; `runAiRequest` rejects with it. */
+export interface AiFailure {
+  kind: AiFailureKind;
+  message: string;
+  retryable: boolean;
+  retry_after_seconds: number | null;
+}
+
+export function isAiFailure(error: unknown): error is AiFailure {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    typeof (error as AiFailure).kind === "string" &&
+    typeof (error as AiFailure).message === "string"
+  );
+}
+
+/**
+ * Runs an AI request with the chosen model. `onEvent` receives the events
+ * as they arrive; the promise resolves with the complete result or rejects
+ * with an `AiFailure`. `id` identifies the request for `cancelAiRequest`
+ * (1 to 64 letters, digits, or `-`, such as `crypto.randomUUID()`).
+ */
+export function runAiRequest(
+  id: string,
+  request: AiRequest,
+  onEvent: (event: AiEvent) => void,
+): Promise<AiResult> {
+  const events = new Channel<AiEvent>(onEvent);
+  return invoke<AiResult>("run_ai_request", { id, request, events });
+}
+
+/** Cancels a running AI request. Resolves with whether it was running. */
+export function cancelAiRequest(id: string): Promise<boolean> {
+  return invoke<boolean>("cancel_ai_request", { id });
+}
+
+/**
+ * The message of a rejected command. Rust commands reject with a string, and
+ * AI requests with an `AiFailure`.
+ */
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
+  if (isAiFailure(error)) return error.message;
   return String(error);
 }
