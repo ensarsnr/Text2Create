@@ -235,6 +235,55 @@ export function recoverProjectRollback(): Promise<ProjectView> {
   return invoke<ProjectView>("recover_project_rollback");
 }
 
+/** A model as described by its provider adapter (ADR-0020). */
+export interface ModelInfo {
+  id: string;
+  context_tokens: number;
+  max_output_tokens: number;
+  structured_output: "none" | "json_object" | "json_schema";
+  tool_calling: boolean;
+  streaming: boolean;
+}
+
+/** A provider. The view says whether a key is stored, never the key. */
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  key_stored: boolean;
+  models: ModelInfo[];
+}
+
+export interface ModelChoice {
+  provider: string;
+  model: string;
+}
+
+export interface AiSettings {
+  providers: ProviderInfo[];
+  selected: ModelChoice | null;
+}
+
+export function aiSettings(): Promise<AiSettings> {
+  return invoke<AiSettings>("ai_settings");
+}
+
+/**
+ * Sends an API key to the Rust core, which saves it in the macOS Keychain.
+ * The key is never returned by any command.
+ */
+export function saveProviderKey(provider: string, key: string): Promise<AiSettings> {
+  return invoke<AiSettings>("save_provider_key", { provider, key });
+}
+
+/** Removes a provider's API key from the Keychain. */
+export function removeProviderKey(provider: string): Promise<AiSettings> {
+  return invoke<AiSettings>("remove_provider_key", { provider });
+}
+
+export function selectModel(provider: string, model: string): Promise<AiSettings> {
+  return invoke<AiSettings>("select_model", { provider, model });
+}
+
 /** The message of a rejected command. Rust commands reject with a string. */
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;

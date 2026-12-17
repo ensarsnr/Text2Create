@@ -60,7 +60,7 @@
 
 - Provider adapter interface
 - Adapters for at least one cloud provider and Ollama, with others added incrementally
-- Secure API key storage (planned: macOS Keychain)
+- Secure API key storage in the macOS Keychain
 - Streaming, cancellation, timeouts, and error handling
 - Requirement clarification flow (Describe → Understand)
 

@@ -1,0 +1,296 @@
+// Provider API keys and the model choice (#17, ADR-0021). A key is sent to
+// the Rust core once, when it is saved, and is kept only in the macOS
+// Keychain; this screen never receives it back and does not store it.
+
+import { useEffect, useState } from "react";
+import {
+  aiSettings,
+  errorMessage,
+  removeProviderKey,
+  saveProviderKey,
+  selectModel,
+  type AiSettings,
+  type ModelInfo,
+  type ProviderInfo,
+} from "./api";
+import { TopBar } from "./TopBar";
+
+const STRUCTURED_OUTPUT: Record<ModelInfo["structured_output"], string> = {
+  none: "No structured output",
+  json_object: "JSON output",
+  json_schema: "JSON output that follows a schema",
+};
+
+interface Props {
+  onBack: () => void;
+}
+
+export function AiSettingsScreen({ onBack }: Props) {
+  const [settings, setSettings] = useState<AiSettings | null>(null);
+  const [providerId, setProviderId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let current = true;
+    aiSettings().then(
+      (result) => {
+        if (!current) return;
+        setSettings(result);
+        setProviderId(result.selected?.provider ?? result.providers[0]?.id ?? null);
+      },
+      (error: unknown) => {
+        if (current) setLoadError(`The settings could not be loaded. ${errorMessage(error)}`);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, []);
+
+  const provider = settings?.providers.find((p) => p.id === providerId) ?? null;
+
+  return (
+    <div className="app">
+      <TopBar>
+        <button type="button" onClick={onBack}>
+          Back to projects
+        </button>
+      </TopBar>
+      <main className="page">
+        <header className="intro">
+          <h1>AI settings</h1>
+          <p className="muted">
+            Choose the AI provider and model that Text2Create uses. API keys are stored in the
+            macOS Keychain and are never shown again.
+          </p>
+        </header>
+        {loadError && (
+          <p role="alert" className="message error">
+            {loadError}
+          </p>
+        )}
+        {settings === null && !loadError && <p className="muted">Loading settings…</p>}
+        {settings && provider && (
+          <>
+            <section className="panel" aria-labelledby="provider-title">
+              <h2 id="provider-title">Provider and API key</h2>
+              <div className="field">
+                <label htmlFor="provider">Provider</label>
+                <select
+                  id="provider"
+                  value={provider.id}
+                  onChange={(event) => setProviderId(event.currentTarget.value)}
+                >
+                  {settings.providers.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <ProviderKey key={provider.id} provider={provider} onChanged={setSettings} />
+            </section>
+            <ModelPanel
+              key={`model-${provider.id}`}
+              provider={provider}
+              selected={settings.selected}
+              onChanged={setSettings}
+            />
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function ProviderKey({
+  provider,
+  onChanged,
+}: {
+  provider: ProviderInfo;
+  onChanged: (settings: AiSettings) => void;
+}) {
+  // The key exists only in this input until it is saved, and is cleared
+  // then. It is not kept anywhere else in the frontend.
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  async function save() {
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    try {
+      const result = await saveProviderKey(provider.id, key);
+      setKey("");
+      onChanged(result);
+      setDone(`The ${provider.name} API key was saved in the Keychain.`);
+    } catch (e) {
+      setError(`The API key was not saved. ${errorMessage(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    try {
+      onChanged(await removeProviderKey(provider.id));
+      setConfirmRemove(false);
+      setDone(`The ${provider.name} API key was removed from the Keychain.`);
+    } catch (e) {
+      setError(`The API key was not removed. ${errorMessage(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <p>
+        <span className="tag">
+          {provider.key_stored ? "API key stored in the Keychain" : "No API key stored"}
+        </span>
+      </p>
+      <form
+        className="create-form"
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          void save();
+        }}
+      >
+        <div className="field">
+          <label htmlFor="api-key">
+            {provider.key_stored ? "New API key" : "API key"}
+          </label>
+          <input
+            id="api-key"
+            type="password"
+            value={key}
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="api-key-hint"
+            onChange={(event) => setKey(event.currentTarget.value)}
+          />
+          <span id="api-key-hint" className="hint">
+            The key is saved in the macOS Keychain and cannot be shown again.
+          </span>
+        </div>
+        <div className="actions">
+          <button type="submit" className="primary" disabled={busy || key.trim() === ""}>
+            {provider.key_stored ? "Replace key" : "Save key"}
+          </button>
+          {provider.key_stored && !confirmRemove && (
+            <button type="button" onClick={() => setConfirmRemove(true)} disabled={busy}>
+              Remove key
+            </button>
+          )}
+        </div>
+      </form>
+      {confirmRemove && (
+        <div className="plan" role="region" aria-label="Remove API key">
+          <p>
+            Remove the {provider.name} API key from the Keychain? Text2Create cannot use{" "}
+            {provider.name} until you enter a key again.
+          </p>
+          <div className="actions">
+            <button type="button" className="primary" onClick={() => void remove()} disabled={busy}>
+              Remove
+            </button>
+            <button type="button" onClick={() => setConfirmRemove(false)} disabled={busy}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      <p className="muted small">
+        Testing the connection is not available yet: it needs the {provider.name} adapter.
+      </p>
+      {error && (
+        <p role="alert" className="message error">
+          {error}
+        </p>
+      )}
+      {done && (
+        <p role="status" className="message">
+          {done}
+        </p>
+      )}
+    </>
+  );
+}
+
+function ModelPanel({
+  provider,
+  selected,
+  onChanged,
+}: {
+  provider: ProviderInfo;
+  selected: AiSettings["selected"];
+  onChanged: (settings: AiSettings) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = selected?.provider === provider.id ? selected.model : "";
+  const model = provider.models.find((m) => m.id === current);
+
+  async function choose(id: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      onChanged(await selectModel(provider.id, id));
+    } catch (e) {
+      setError(`The model was not chosen. ${errorMessage(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel" aria-labelledby="model-title">
+      <h2 id="model-title">Model choice</h2>
+      {provider.models.length === 0 ? (
+        <p className="muted">
+          No models are available for {provider.name} yet. They become available with its
+          adapter.
+        </p>
+      ) : (
+        <div className="field">
+          <label htmlFor="model">Model</label>
+          <select
+            id="model"
+            value={current}
+            disabled={busy}
+            onChange={(event) => void choose(event.currentTarget.value)}
+          >
+            {current === "" && <option value="">Choose a model</option>}
+            {provider.models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.id}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      {model && (
+        <ul className="acceptance" aria-label="Model capabilities">
+          <li>Context: {model.context_tokens.toLocaleString("en-US")} tokens</li>
+          <li>Output: up to {model.max_output_tokens.toLocaleString("en-US")} tokens</li>
+          <li>{STRUCTURED_OUTPUT[model.structured_output]}</li>
+          <li>{model.streaming ? "Streams its answers" : "Answers at once, without streaming"}</li>
+          <li>{model.tool_calling ? "Can call tools" : "Cannot call tools"}</li>
+        </ul>
+      )}
+      {error && (
+        <p role="alert" className="message error">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}

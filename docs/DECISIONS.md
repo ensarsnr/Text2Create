@@ -43,6 +43,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0018](#adr-0018-project-history-and-rollback) | Project history and rollback | Accepted (provisional) |
 | [ADR-0019](#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library) | Frontend component tests with Vitest and React Testing Library | Accepted |
 | [ADR-0020](#adr-0020-ai-provider-interface-and-http-transport) | AI provider interface and HTTP transport | Accepted (provisional) |
+| [ADR-0021](#adr-0021-api-keys-in-the-macos-keychain) | API keys in the macOS Keychain | Accepted (provisional) |
 
 ---
 
@@ -412,6 +413,42 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 ---
 
+## ADR-0021: API keys in the macOS Keychain
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-17
+
+**Context:** Cloud providers need API keys, and SECURITY.md requires them to be kept in the operating system's secure storage, never in plain-text files, the project database, the Project IR, the frontend, logs, or prompts ([#17](https://github.com/ensarsnr/Text2Create/issues/17)). The decision log listed the Keychain integration approach as an open question. The users must be able to add, replace, and remove keys, and to choose a provider and model from the capability descriptors of ADR-0020.
+
+**Decision:**
+
+- **One generic password item per provider in the login keychain.** Its service is the bundle identifier (`io.github.ensarsnr.text2create`, ADR-0013), its account is the provider identifier (`openai`), and its label is `Text2Create API key (<provider>)`. Saving replaces an existing item. Nothing about a key is written anywhere else by Text2Create.
+- **`security-framework` binds the Keychain.** The application uses its generic password and item search functions directly, behind a small `SecretStore` trait (save, load, contains, delete) with a Keychain implementation on macOS and an in-memory implementation for tests. On other platforms every operation fails, so keys are never written elsewhere.
+- **Keys go in, never out.** The frontend sends a key once, with `save_provider_key`. The key is checked (1 to 512 visible ASCII characters, surrounding whitespace removed) and moved into an `ApiKey` before anything else, and written to the Keychain. No command returns a key: the settings view says only whether one is stored, which is found by a search that reads neither the key nor its attributes. Reading a key (`load`) is for provider adapters (#18) inside the core.
+- **Keys stay out of messages.** `ApiKey` cannot be cloned, serialized, or displayed, its `Debug` output is redacted, and its bytes are overwritten when it is dropped. Errors carry only the Keychain status code and fixed text, never a key, and input that is not a known provider is not repeated in errors. Copies outside `ApiKey` (the IPC message, the frontend input until it is cleared, and buffers of the Keychain framework) cannot be cleared from the core.
+- **No caching.** Every operation asks the Keychain, so removing a key takes effect immediately.
+- **The model choice is not a secret.** It is kept in `ai-settings.json` in the application data directory, replaced by writing a new file and renaming it. A missing, unreadable, or outdated file means that no model is chosen.
+- **Models come from the adapters.** The settings list only providers the application supports (OpenAI for now) and the models their adapters describe (ADR-0020). Until the OpenAI adapter exists (#18), it lists no models, and the connection test is added with the adapter.
+- **Narrow commands.** `ai_settings`, `save_provider_key`, `remove_provider_key`, and `select_model` are allowed for the main window; there is no general Keychain command.
+
+**Alternatives considered:**
+
+- `keyring` 4.2.0 (MIT OR Apache-2.0, maintained). It is a cross-platform layer whose macOS store uses `security-framework` 3.7 itself, and it adds `keyring-core`, `apple-native-keyring-store`, and `log`. Text2Create targets macOS only, so the extra layer brings no benefit.
+- The data protection keychain (`kSecUseDataProtectionKeychain`), which needs a signed application with entitlements. It can be revisited with code signing (Milestone 7).
+- Encrypting keys into a file with a key from the Keychain, which adds a second store with no gain.
+- Keeping keys in memory only, which makes users enter them again after every start.
+
+**Validation required:** a manual test on macOS shows that keys are saved, replaced, read, and removed in the login keychain by the development build and by the bundled application (see [DEVELOPMENT.md](DEVELOPMENT.md#testing-the-macos-keychain)), and that the OpenAI adapter (#18) reads the key without exposing it.
+
+**Consequences:**
+
+- Adds `security-framework` 3.7.0 and `security-framework-sys` 2.17.0 (MIT OR Apache-2.0). Their other dependencies are already part of Tauri.
+- The application now links `text2create-ai` for its model descriptors, which adds `futures-core`.
+- The Keychain grants access to the program that created an item. Unsigned development builds change with every build, so macOS may ask the user to allow access to a stored key after a rebuild.
+- Keys are not shared between macOS user accounts or machines.
+
+---
+
 ## Open Questions
 
 These questions do not yet have ADRs. They should be resolved through discussion or prototypes, then recorded as ADRs.
@@ -419,7 +456,6 @@ These questions do not yet have ADRs. They should be resolved through discussion
 | Topic | Question | Expected milestone |
 | --- | --- | --- |
 | Frontend tooling | Which state management and component library? (Build tool decided in ADR-0012.) | 1–2 |
-| Secrets | macOS Keychain integration approach | 3 |
 | Sandboxing | What isolation is practical for tool execution on macOS? | 4 |
 | Approval UX | Per action, per plan, or per session approvals? | 4 |
 | First workflow | Which concrete electronics or embedded workflow is the first end-to-end target? | 5 |

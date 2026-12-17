@@ -1,0 +1,229 @@
+// Component tests for the AI settings screen (#17). The Rust commands are
+// replaced with Tauri's IPC mock. A key is sent once with
+// `save_provider_key` and no command returns it.
+
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import type { InvokeArgs } from "@tauri-apps/api/core";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import App from "./App";
+import type { AiSettings, ModelInfo, ProjectList } from "./api";
+
+type Handler = (args: InvokeArgs | undefined) => unknown;
+
+/** Mocks the Rust commands and records every call. Unknown commands fail. */
+function mockCommands(handlers: Record<string, Handler>) {
+  const calls: { cmd: string; args: InvokeArgs | undefined }[] = [];
+  mockIPC((cmd, args) => {
+    calls.push({ cmd, args });
+    const handler = handlers[cmd];
+    if (!handler) throw `unexpected command ${cmd}`;
+    return handler(args);
+  });
+  return calls;
+}
+
+const KEY = "sk-test-KNOWN-KEY-4f9c2a7e1b";
+const projects: ProjectList = { projects: [], unreadable: [] };
+
+function model(id: string, overrides: Partial<ModelInfo> = {}): ModelInfo {
+  return {
+    id,
+    context_tokens: 128000,
+    max_output_tokens: 16000,
+    structured_output: "json_schema",
+    tool_calling: false,
+    streaming: true,
+    ...overrides,
+  };
+}
+
+function settings(keyStored: boolean, models: ModelInfo[] = []): AiSettings {
+  return {
+    providers: [{ id: "openai", name: "OpenAI", key_stored: keyStored, models }],
+    selected: null,
+  };
+}
+
+async function openSettings() {
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "AI settings" }));
+  await screen.findByRole("heading", { level: 1, name: "AI settings" });
+  await screen.findByLabelText("Provider");
+}
+
+function keyInput(): HTMLInputElement {
+  return screen.getByLabelText<HTMLInputElement>(/API key$/, { selector: "input" });
+}
+
+beforeEach(() => {
+  Object.assign(globalThis, { isTauri: true });
+  localStorage.clear();
+  sessionStorage.clear();
+});
+
+afterEach(() => {
+  cleanup();
+  clearMocks();
+  Reflect.deleteProperty(globalThis, "isTauri");
+});
+
+describe("AI settings", () => {
+  it("shows the provider, its key status, and that no models are available yet", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(false),
+    });
+    await openSettings();
+    expect(screen.getByText("No API key stored")).toBeTruthy();
+    expect(screen.getByRole("option", { name: "OpenAI" })).toBeTruthy();
+    expect(screen.getByText(/No models are available for OpenAI yet/)).toBeTruthy();
+    expect(screen.getByText(/Testing the connection is not available yet/)).toBeTruthy();
+    expect(keyInput().type).toBe("password");
+    expect(keyInput().autocomplete).toBe("off");
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save key" });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(keyInput(), { target: { value: "   " } });
+    expect(save.disabled).toBe(true);
+    expect(calls.map((c) => c.cmd)).toEqual(["list_projects", "ai_settings"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to projects" }));
+    await screen.findByRole("heading", { level: 1, name: "Your projects" });
+  });
+
+  it("sends a key once, clears it, and never keeps it in the frontend", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(false),
+      save_provider_key: () => settings(true),
+    });
+    await openSettings();
+    fireEvent.change(keyInput(), { target: { value: KEY } });
+    fireEvent.click(screen.getByRole("button", { name: "Save key" }));
+
+    await screen.findByText("The OpenAI API key was saved in the Keychain.");
+    expect(calls.filter((c) => c.cmd === "save_provider_key")).toEqual([
+      { cmd: "save_provider_key", args: { provider: "openai", key: KEY } },
+    ]);
+    expect(keyInput().value).toBe("");
+    expect(screen.getByText("API key stored in the Keychain")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Replace key" })).toBeTruthy();
+    expect(screen.getByLabelText("New API key")).toBeTruthy();
+    expect(document.body.innerHTML).not.toContain(KEY);
+    expect(JSON.stringify({ ...localStorage })).not.toContain(KEY);
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain(KEY);
+    // Only the save command carried the key.
+    const others = calls.filter((c) => c.cmd !== "save_provider_key");
+    expect(JSON.stringify(others)).not.toContain(KEY);
+  });
+
+  it("replaces a stored key", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(true),
+      save_provider_key: () => settings(true),
+    });
+    await openSettings();
+    expect(screen.getByText("API key stored in the Keychain")).toBeTruthy();
+    fireEvent.change(keyInput(), { target: { value: "sk-new" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace key" }));
+    await screen.findByText(/was saved in the Keychain/);
+    expect(calls.at(-1)).toEqual({
+      cmd: "save_provider_key",
+      args: { provider: "openai", key: "sk-new" },
+    });
+  });
+
+  it("shows why a key was not saved", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(false),
+      save_provider_key: () => {
+        throw "The API key could not be saved in the Keychain (Keychain error -25293).";
+      },
+    });
+    await openSettings();
+    fireEvent.change(keyInput(), { target: { value: KEY } });
+    fireEvent.click(screen.getByRole("button", { name: "Save key" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "The API key was not saved. The API key could not be saved in the Keychain (Keychain error -25293).",
+    );
+    expect(screen.getByText("No API key stored")).toBeTruthy();
+  });
+
+  it("removes a key only after confirmation", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(true),
+      remove_provider_key: () => settings(false),
+    });
+    await openSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Remove key" }));
+    const confirm = screen.getByRole("region", { name: "Remove API key" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("region", { name: "Remove API key" })).toBeNull();
+    expect(calls.some((c) => c.cmd === "remove_provider_key")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove key" }));
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "Remove API key" })).getByRole("button", {
+        name: "Remove",
+      }),
+    );
+    await screen.findByText("The OpenAI API key was removed from the Keychain.");
+    expect(calls.at(-1)).toEqual({ cmd: "remove_provider_key", args: { provider: "openai" } });
+    expect(screen.getByText("No API key stored")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove key" })).toBeNull();
+  });
+
+  it("chooses a model from the provider's descriptors and shows its capabilities", async () => {
+    const models = [
+      model("model-a"),
+      model("model-b", { structured_output: "json_object", streaming: false, tool_calling: true }),
+    ];
+    const chosen: AiSettings = {
+      ...settings(true, models),
+      selected: { provider: "openai", model: "model-b" },
+    };
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(true, models),
+      select_model: () => chosen,
+    });
+    await openSettings();
+    const select = screen.getByLabelText<HTMLSelectElement>("Model");
+    expect(select.value).toBe("");
+    expect(screen.queryByRole("list", { name: "Model capabilities" })).toBeNull();
+
+    fireEvent.change(select, { target: { value: "model-b" } });
+    const capabilities = await screen.findByRole("list", { name: "Model capabilities" });
+    expect(calls.at(-1)).toEqual({
+      cmd: "select_model",
+      args: { provider: "openai", model: "model-b" },
+    });
+    expect(screen.getByLabelText<HTMLSelectElement>("Model").value).toBe("model-b");
+    const text = capabilities.textContent ?? "";
+    expect(text).toContain("Context: 128,000 tokens");
+    expect(text).toContain("Output: up to 16,000 tokens");
+    expect(text).toContain("JSON output");
+    expect(text).not.toContain("schema");
+    expect(text).toContain("without streaming");
+    expect(text).toContain("Can call tools");
+  });
+
+  it("shows when the settings cannot be loaded", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => {
+        throw "The Keychain could not be checked for API keys (Keychain error -25308).";
+      },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "AI settings" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("The settings could not be loaded.");
+    expect(alert.textContent).toContain("Keychain error -25308");
+    await waitFor(() => expect(screen.queryByLabelText("Provider")).toBeNull());
+  });
+});
