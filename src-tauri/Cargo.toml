@@ -12,7 +12,7 @@ rust-version = "1.90"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [workspace]
-members = ["crates/text2create-ai", "crates/text2create-ir", "crates/text2create-store"]
+members = ["crates/text2create-ai", "crates/text2create-ir", "crates/text2create-providers", "crates/text2create-store"]
 
 [lib]
 name = "text2create_lib"
@@ -29,6 +29,7 @@ thiserror = "2.0.21"
 text2create-ir = { path = "crates/text2create-ir" }
 text2create-store = { path = "crates/text2create-store" }
 text2create-ai = { path = "crates/text2create-ai" }
+text2create-providers = { path = "crates/text2create-providers" }
 
 # Provider API keys in the macOS Keychain (ADR-0021). Default features (TLS
 # options) are not needed; the generic password API is always available.
@@ -40,3 +41,7 @@ serde_json = "1.0.154"
 # Writes a rollback journal directly in a test. The same version and
 # features as `text2create-store`, so no package is added.
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+# The local test server, for connection tests without a network connection.
+text2create-providers = { path = "crates/text2create-providers", features = ["test-server"] }
+# Runs the asynchronous connection test in tests. Already used by Tauri.
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }

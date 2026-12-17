@@ -68,6 +68,7 @@ pub fn run() {
             ai_settings::save_provider_key,
             ai_settings::remove_provider_key,
             ai_settings::select_model,
+            ai_settings::test_provider_connection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");

@@ -44,6 +44,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0019](#adr-0019-frontend-component-tests-with-vitest-and-react-testing-library) | Frontend component tests with Vitest and React Testing Library | Accepted |
 | [ADR-0020](#adr-0020-ai-provider-interface-and-http-transport) | AI provider interface and HTTP transport | Accepted (provisional) |
 | [ADR-0021](#adr-0021-api-keys-in-the-macos-keychain) | API keys in the macOS Keychain | Accepted (provisional) |
+| [ADR-0022](#adr-0022-openai-adapter-and-http-client) | OpenAI adapter and HTTP client | Accepted (provisional) |
 
 ---
 
@@ -446,6 +447,45 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - The application now links `text2create-ai` for its model descriptors, which adds `futures-core`.
 - The Keychain grants access to the program that created an item. Unsigned development builds change with every build, so macOS may ask the user to allow access to a stored key after a rebuild.
 - Keys are not shared between macOS user accounts or machines.
+
+---
+
+## ADR-0022: OpenAI adapter and HTTP client
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-17
+
+**Context:** The minimum working flow needs one capable cloud provider ([#18](https://github.com/ensarsnr/Text2Create/issues/18)). ADR-0020 left the HTTP client to the first adapter. The adapter must stream, support structured output and cancellation, map errors to the common error model, read its key only from the Keychain (ADR-0021), send requests only to the configured endpoint, and be tested without a network connection or API key. ADR-0021 deferred the model list and the connection test to this adapter.
+
+**Decision:**
+
+- **A crate for adapters.** Adapters live in `text2create-providers`, which depends on `text2create-ai` and the HTTP client but not on Tauri (verified in CI). `text2create-ai` stays free of HTTP. The `Provider` trait was implemented without changes.
+- **`reqwest` 0.13 over rustls.** Default features are off; only `rustls` is enabled: rustls 0.23 with the `aws-lc-rs` cryptography provider, and server certificates verified by macOS through `rustls-platform-verifier`, so the system's trust settings apply. HTTP/1.1 only; no cookies, compression, or proxies from the macOS system settings.
+- **Narrow network access.** An endpoint must be HTTPS; plain HTTP is accepted only on this computer (`localhost`, `127.0.0.1`, `::1`), for tests. Redirects are not followed. Connections time out after 15 seconds and connection tests after 30 seconds; the total and idle limits of requests are applied by `run` (ADR-0020). One event may be at most 8 MiB, a streamed response 64 MiB, and an error response is read up to 64 KiB.
+- **The Responses API.** Requests go to `POST /v1/responses` with `stream: true` and `store: false` (OpenAI does not keep the response for later retrieval), the system instructions as `instructions`, the conversation as `input` messages, `max_output_tokens`, and `text.format`: `text`, or `json_schema` with the request's name and schema and `strict` set when the request requires the schema (`json_object` for models that only guarantee JSON). Of the server-sent events, `response.output_text.delta` carries the text; `response.refusal.*` marks the response as refused; `response.completed` ends it with the token usage; `response.incomplete` ends it at the output limit (`max_output_tokens`) or as refused (`content_filter`) and fails otherwise; `response.failed` and `error` fail it. Other events are ignored, so new event types do not break the adapter. The event shapes follow OpenAI's API reference and the type definitions of its official Python SDK.
+- **Error mapping.** HTTP 401 and 403 are authentication errors. HTTP 429 is a rate limit with the delay from `retry-after-ms` or `retry-after`; for exhausted quotas, credits, or spending limits no delay is given. HTTP 404 and the code `model_not_found` mean an unknown model; other 4xx statuses are invalid requests; 5xx statuses make the provider unavailable; policy codes (`invalid_prompt`, `bio_policy`, `misalignment_policy_violation`) are refusals. Connection failures, interrupted responses, and time limits map to unavailability and timeouts, and cancellation is reported by `run`. Messages from OpenAI and its response bodies are never shown, because they can repeat part of the key or the request; only short error codes such as `invalid_json_schema` are added to messages.
+- **Models.** The adapter describes the four current models that OpenAI's model overview recommends: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`. Each has a context window of 1,050,000 tokens (at most 922,000 of them input), at most 128,000 output tokens, and supports Structured Outputs, streaming, function calling, and the Responses API, according to their model pages on 2026-12-17. Older models are left out: most are deprecated or shut down. The list is static (ADR-0020) and must be updated when OpenAI changes its models.
+- **Keys.** The application reads the key from the Keychain for every use and creates an adapter with it; the adapter keeps it only in a sensitive `Authorization` header, which is redacted in debug output, and overwrites the temporary buffer that built the header. The header's own copy and the buffers of the HTTP and TLS libraries are freed but cannot be overwritten.
+- **Connection test.** `test_provider_connection` retrieves the chosen model, or the provider's first model if none is chosen, with `GET /v1/models/<id>`, which generates nothing. It returns only the model's identifier, never the key, and does not hold the settings lock while it waits. The main window may call it; no other permission is added.
+- **Tests without a network.** The `test-server` feature provides a small HTTP server on `127.0.0.1` with scripted replies. Tests check requests, streaming, JSON and JSON Schema output, the error mapping, broken responses, redirects, size limits, and that cancelling, timing out, or dropping a request closes its connection. A manual test with a real key reads the key from the Keychain and is never run in CI.
+
+**Alternatives considered:**
+
+- `native-tls`, which uses Apple's Secure Transport: deprecated by Apple and without TLS 1.3.
+- rustls with the `ring` provider: about as many packages, but `reqwest` then needs a process-wide default provider or a hand-built TLS configuration.
+- `hyper` without `reqwest`: fewer abstractions, but connection handling, TLS setup, and time limits would be written here.
+- The Chat Completions API: OpenAI recommends the Responses API for new integrations.
+- OpenAI's or community SDK crates (see ADR-0020), and mock server crates such as `wiremock` or `mockito`, which bring more dependencies than the small test server.
+- Listing more models, including deprecated ones.
+
+**Validation required:** the manual test with a real key ([DEVELOPMENT.md](DEVELOPMENT.md#testing-the-openai-adapter)) shows that the connection test, streamed text, schema-constrained JSON, and cancellation work against the real API with the key from the Keychain, in the development build and the bundled application. The Ollama adapter (#19) completes the validation of ADR-0020.
+
+**Consequences:**
+
+- Adds 34 runtime packages (`reqwest`, `hyper`, `rustls`, `aws-lc-rs`, and their dependencies) and 2 build-time packages, all under permissive licenses (see [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)). `aws-lc-sys` compiles C code, which needs the Xcode command line tools that Tauri already needs.
+- Exhausted quotas are reported as rate limits, which the error model marks as retryable, although waiting does not help; their message does not say that the quota is exhausted. A 403 for an unsupported region is reported as an authentication error.
+- Proxies configured in the macOS system settings are not used.
+- The model list ages with OpenAI's releases and deprecations.
 
 ---
 

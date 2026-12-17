@@ -1,0 +1,32 @@
+[package]
+name = "text2create-providers"
+version = "0.1.0"
+description = "AI provider adapters for Text2Create"
+authors = ["The Text2Create Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/ensarsnr/Text2Create"
+publish = false
+edition = "2024"
+rust-version = "1.90"
+
+# This crate must not depend on Tauri (ADR-0020, ADR-0022). CI verifies this.
+[dependencies]
+text2create-ai = { path = "../text2create-ai" }
+# Turns the steps of a response into the `Stream` of ADR-0020. Already a
+# dependency of the HTTP client.
+futures-util = { version = "0.3.34", default-features = false }
+# The HTTP client (ADR-0022): HTTP/1.1 over rustls, with certificates
+# verified by macOS. No proxies from the system settings, no HTTP/2, no
+# cookies.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[features]
+# A local HTTP server with scripted responses, for tests of callers.
+test-server = []
+
+[dev-dependencies]
+# The integration tests use the test server of this crate.
+text2create-providers = { path = ".", features = ["test-server"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
