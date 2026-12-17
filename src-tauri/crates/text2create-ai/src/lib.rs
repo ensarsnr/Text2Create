@@ -18,6 +18,12 @@
 //!    which aborts the request;
 //! 4. returns the complete [`Response`].
 //!
+//! The application does not call adapters directly either. It registers
+//! them in a [`service::Registry`] and sends its requests through the
+//! [`service`] module, which finds the chosen provider and model, validates
+//! the request before any key is read or anything is sent, creates the
+//! adapter with its key, and runs the request with [`run`] (ADR-0023).
+//!
 //! Model output is untrusted input. [`Response::json`] parses structured
 //! output strictly into a Rust type and rejects output that was cut off or
 //! refused; the result must still be validated like any other input (for
@@ -32,6 +38,7 @@ mod error;
 mod model;
 mod request;
 mod run;
+pub mod service;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;

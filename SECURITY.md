@@ -38,6 +38,7 @@ Text2Create is intended to execute AI-planned operations on a user's machine. Th
 - Secrets (API keys, tokens, passwords, private keys) must never be committed to the repository, including in tests, examples, fixtures, screenshots, or logs.
 - At runtime, secrets are stored in the operating system's secure storage, not in plain-text configuration files or the project database. Provider API keys are kept in the macOS Keychain ([ADR-0021](docs/DECISIONS.md#adr-0021-api-keys-in-the-macos-keychain)).
 - Secrets must never be sent to the frontend, written to logs, included in AI prompts, or stored in the Project IR.
+- The core reads a provider API key from the Keychain only to create that provider's adapter for one request, after the request has been validated, and drops it right after ([ADR-0023](docs/DECISIONS.md#adr-0023-ai-application-service-and-ai-request-commands)). AI request results and errors contain neither keys nor provider responses verbatim.
 - If a secret is committed accidentally, treat it as compromised: revoke and rotate it immediately. Removing it from Git history alone is not sufficient.
 
 ### Least Privilege
@@ -71,7 +72,7 @@ AI models can be manipulated by instructions embedded in the content they proces
 
 Mitigations the design must include:
 
-- Model output cannot grant itself permissions or bypass approvals.
+- Model output cannot grant itself permissions or bypass approvals. The AI request commands return output as data; they execute nothing and have no access to projects.
 - Tool calls proposed by a model are validated against the tool's declared parameters and permissions before execution.
 - Commands are executed with structured arguments, not by building shell strings from model output.
 - Data written into the Project IR from models or external sources is validated.

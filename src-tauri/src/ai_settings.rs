@@ -4,6 +4,10 @@
 //! leave the core: no command returns one, and the settings view only says
 //! whether a key is stored. The chosen model is not a secret and is kept in
 //! a small JSON file in the application data directory.
+//!
+//! The providers are those of a [`Registry`] (ADR-0023). AI requests use the
+//! chosen model through [`AiSettingsService::prepare_request`], which reads
+//! the key only to create the provider's adapter.
 
 use std::fs;
 use std::io;
@@ -11,9 +15,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use text2create_ai::{ModelDescriptor, StructuredOutput};
+use text2create_ai::service::{
+    AiError, AiRequest, ConnectedRequest, KeyRequirement, ProviderRegistration, Registry,
+};
+use text2create_ai::{ModelDescriptor, ProviderError, StructuredOutput};
 
-use crate::secrets::{ApiKey, SecretStore};
+use crate::secrets::{ApiKey, SecretStore, StoreFailure};
 
 /// The file with the chosen model, in the application data directory.
 pub const SETTINGS_FILE: &str = "ai-settings.json";
@@ -21,28 +28,28 @@ pub const SETTINGS_FILE: &str = "ai-settings.json";
 /// The version of [`SETTINGS_FILE`].
 const SETTINGS_VERSION: u32 = 1;
 
-/// A provider the application supports.
-pub struct ProviderEntry {
-    /// The identifier used in commands and as the Keychain account.
-    pub id: &'static str,
-    /// The name shown to the user.
-    pub name: &'static str,
-    /// The models that can be chosen, as described by the provider's
-    /// adapter.
-    pub models: Vec<ModelDescriptor>,
-}
-
-/// The providers whose keys can be stored.
+/// The providers the application supports. Their identifiers are used in
+/// commands and as the Keychain accounts.
 ///
-/// Model descriptors belong to the provider adapters (ADR-0020). The OpenAI
-/// adapter (#18) does not exist yet, so OpenAI lists no models until it adds
-/// them; no model data is assumed here.
-pub fn providers() -> Vec<ProviderEntry> {
-    vec![ProviderEntry {
-        id: "openai",
-        name: "OpenAI",
-        models: Vec::new(),
-    }]
+/// Model descriptors and adapters belong to the provider adapters
+/// (ADR-0020). The OpenAI adapter (#18) is not part of this build, so OpenAI
+/// lists no models and cannot be connected; no model data is assumed here.
+pub fn providers() -> Registry {
+    let mut registry = Registry::new();
+    registry
+        .register(ProviderRegistration::new(
+            "openai",
+            "OpenAI",
+            Vec::new(),
+            KeyRequirement::ApiKey,
+            |_| {
+                Err(ProviderError::Unavailable {
+                    reason: "its adapter is not part of this version".to_owned(),
+                })
+            },
+        ))
+        .expect("provider identifiers are unique");
+    registry
 }
 
 /// The settings shown to the frontend. They never contain a key.
@@ -111,7 +118,18 @@ struct SettingsFile {
 pub struct AiSettingsService {
     store: Box<dyn SecretStore>,
     directory: PathBuf,
-    providers: Vec<ProviderEntry>,
+    providers: Registry,
+}
+
+/// Why an AI request could not be prepared.
+#[derive(Debug)]
+pub enum PrepareError {
+    /// No model is chosen, or the chosen one is no longer available.
+    NoModelChosen,
+    /// The key could not be read from the Keychain.
+    KeyStore(StoreFailure),
+    /// The request or the provider failed.
+    Ai(AiError),
 }
 
 const UNKNOWN_PROVIDER: &str = "This provider is not supported.";
@@ -119,11 +137,7 @@ const UNKNOWN_PROVIDER: &str = "This provider is not supported.";
 impl AiSettingsService {
     /// A service that stores keys in `store` and the model choice in
     /// `directory`.
-    pub fn new(
-        store: Box<dyn SecretStore>,
-        directory: PathBuf,
-        providers: Vec<ProviderEntry>,
-    ) -> Self {
+    pub fn new(store: Box<dyn SecretStore>, directory: PathBuf, providers: Registry) -> Self {
         Self {
             store,
             directory,
@@ -134,21 +148,19 @@ impl AiSettingsService {
     /// The providers, whether a key is stored for each, and the chosen
     /// model.
     pub fn view(&self) -> Result<AiSettingsView, String> {
-        let mut providers = Vec::with_capacity(self.providers.len());
-        for provider in &self.providers {
-            let key_stored = self.store.contains(provider.id).map_err(|failure| {
+        let mut providers = Vec::with_capacity(self.providers.providers().len());
+        for provider in self.providers.providers() {
+            let key_stored = self.store.contains(provider.id()).map_err(|failure| {
                 format!("The Keychain could not be checked for API keys ({failure}).")
             })?;
             providers.push(ProviderView {
-                id: provider.id,
-                name: provider.name,
+                id: provider.id(),
+                name: provider.name(),
                 key_stored,
-                models: provider.models.iter().map(ModelView::from).collect(),
+                models: provider.models().iter().map(ModelView::from).collect(),
             });
         }
-        let selected = self
-            .read_choice()
-            .filter(|choice| self.model(&choice.provider, &choice.model).is_some());
+        let selected = self.view_choice();
         Ok(AiSettingsView {
             providers,
             selected,
@@ -158,7 +170,7 @@ impl AiSettingsService {
     /// Saves the key of a provider in the Keychain, replacing a stored one.
     pub fn save_key(&self, provider: &str, key: ApiKey) -> Result<AiSettingsView, String> {
         let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
-        self.store.save(provider.id, &key).map_err(|failure| {
+        self.store.save(provider.id(), &key).map_err(|failure| {
             format!("The API key could not be saved in the Keychain ({failure}).")
         })?;
         drop(key);
@@ -169,7 +181,7 @@ impl AiSettingsService {
     /// is not stored is not an error.
     pub fn remove_key(&self, provider: &str) -> Result<AiSettingsView, String> {
         let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
-        self.store.delete(provider.id).map_err(|failure| {
+        self.store.delete(provider.id()).map_err(|failure| {
             format!("The API key could not be removed from the Keychain ({failure}).")
         })?;
         self.view()
@@ -179,12 +191,12 @@ impl AiSettingsService {
     pub fn select_model(&self, provider: &str, model: &str) -> Result<AiSettingsView, String> {
         let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
         let model = self
-            .model(provider.id, model)
+            .model(provider.id(), model)
             .ok_or("This model is not available from the provider.")?;
         let file = SettingsFile {
             version: SETTINGS_VERSION,
             selected: Some(ModelChoice {
-                provider: provider.id.to_owned(),
+                provider: provider.id().to_owned(),
                 model: model.id.clone(),
             }),
         };
@@ -193,15 +205,42 @@ impl AiSettingsService {
         self.view()
     }
 
-    fn provider(&self, id: &str) -> Option<&ProviderEntry> {
-        self.providers.iter().find(|p| p.id == id)
+    /// Prepares a request for the chosen model and creates the adapter of
+    /// its provider.
+    ///
+    /// The request is validated before the Keychain is asked for the key,
+    /// and the key is dropped as soon as the adapter has it. Nothing is sent
+    /// until the returned request runs.
+    pub fn prepare_request(&self, request: AiRequest) -> Result<ConnectedRequest, PrepareError> {
+        let choice = self.view_choice().ok_or(PrepareError::NoModelChosen)?;
+        let prepared = self
+            .providers
+            .prepare(&choice.provider, &choice.model, request)
+            .map_err(PrepareError::Ai)?;
+        let key = if prepared.needs_key() {
+            self.store
+                .load(prepared.provider())
+                .map_err(PrepareError::KeyStore)?
+        } else {
+            None
+        };
+        let connected = prepared.connect(key.as_ref().map(ApiKey::expose));
+        drop(key);
+        connected.map_err(PrepareError::Ai)
+    }
+
+    /// The saved choice, if its model is still available.
+    fn view_choice(&self) -> Option<ModelChoice> {
+        self.read_choice()
+            .filter(|choice| self.model(&choice.provider, &choice.model).is_some())
+    }
+
+    fn provider(&self, id: &str) -> Option<&ProviderRegistration> {
+        self.providers.provider(id)
     }
 
     fn model(&self, provider: &str, model: &str) -> Option<&ModelDescriptor> {
-        self.provider(provider)?
-            .models
-            .iter()
-            .find(|m| m.id == model)
+        self.provider(provider)?.model(model)
     }
 
     /// The saved choice. A missing, unreadable, or invalid file means that
@@ -269,17 +308,17 @@ pub fn select_model(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::secrets::memory::MemoryStore;
 
     const KEY: &str = "sk-test-KNOWN-KEY-4f9c2a7e1b";
     const OTHER_KEY: &str = "sk-test-OTHER-KEY-8d3e6f0a5c";
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "t2c-ai-settings-{name}-{}-{:?}",
                 std::process::id(),
@@ -307,19 +346,30 @@ mod tests {
         }
     }
 
-    fn test_providers() -> Vec<ProviderEntry> {
-        vec![
-            ProviderEntry {
-                id: "openai",
-                name: "OpenAI",
-                models: vec![model("model-a"), model("model-b")],
-            },
-            ProviderEntry {
-                id: "other",
-                name: "Other",
-                models: vec![model("model-c")],
-            },
-        ]
+    /// Registers providers that cannot be connected; the settings never
+    /// connect them.
+    fn registry(entries: &[(&'static str, &'static str, &[&str])]) -> Registry {
+        let mut registry = Registry::new();
+        for &(id, name, models) in entries {
+            let models = models.iter().map(|m| model(m)).collect();
+            registry
+                .register(ProviderRegistration::new(
+                    id,
+                    name,
+                    models,
+                    KeyRequirement::ApiKey,
+                    |_| Err(ProviderError::Authentication),
+                ))
+                .unwrap();
+        }
+        registry
+    }
+
+    const OPENAI: (&str, &str, &[&str]) = ("openai", "OpenAI", &["model-a", "model-b"]);
+    const OTHER: (&str, &str, &[&str]) = ("other", "Other", &["model-c"]);
+
+    fn test_providers() -> Registry {
+        registry(&[OPENAI, OTHER])
     }
 
     fn service(dir: &TempDir) -> (AiSettingsService, MemoryStore) {
@@ -444,10 +494,7 @@ mod tests {
         assert_eq!(service.view().unwrap().selected.unwrap().model, "model-b");
     }
 
-    fn service_with(
-        dir: &TempDir,
-        providers: Vec<ProviderEntry>,
-    ) -> (AiSettingsService, MemoryStore) {
+    fn service_with(dir: &TempDir, providers: Registry) -> (AiSettingsService, MemoryStore) {
         let store = MemoryStore::default();
         let service = AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers);
         (service, store)
@@ -458,7 +505,7 @@ mod tests {
         let dir = TempDir::new("stale");
         let (service, _) = service(&dir);
         service.select_model("other", "model-c").unwrap();
-        let (without_other, _) = service_with(&dir, test_providers().into_iter().take(1).collect());
+        let (without_other, _) = service_with(&dir, registry(&[OPENAI]));
         assert_eq!(without_other.view().unwrap().selected, None);
 
         for content in [
@@ -476,10 +523,15 @@ mod tests {
 
     #[test]
     fn the_application_lists_openai_without_assumed_models() {
-        let providers = providers();
+        let registry = providers();
+        let providers = registry.providers();
         assert_eq!(providers.len(), 1);
-        assert_eq!((providers[0].id, providers[0].name), ("openai", "OpenAI"));
-        assert!(providers[0].models.is_empty());
+        assert_eq!(
+            (providers[0].id(), providers[0].name()),
+            ("openai", "OpenAI")
+        );
+        assert_eq!(providers[0].key(), KeyRequirement::ApiKey);
+        assert!(providers[0].models().is_empty());
     }
 
     /// The test key appears in no result, error, or file of any operation.
