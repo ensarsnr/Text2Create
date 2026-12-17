@@ -1,6 +1,7 @@
 // Component tests for the AI settings screen (#17). The Rust commands are
 // replaced with Tauri's IPC mock. A key is sent once with
-// `save_provider_key` and no command returns it.
+// `save_provider_key` and no command returns it; the connection test runs in
+// the core with the stored key.
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
@@ -78,7 +79,8 @@ describe("AI settings", () => {
     expect(screen.getByText("No API key stored")).toBeTruthy();
     expect(screen.getByRole("option", { name: "OpenAI" })).toBeTruthy();
     expect(screen.getByText(/No models are available for OpenAI yet/)).toBeTruthy();
-    expect(screen.getByText(/Testing the connection is not available yet/)).toBeTruthy();
+    // Without a stored key, there is nothing to test.
+    expect(screen.queryByRole("button", { name: "Test connection" })).toBeNull();
     expect(keyInput().type).toBe("password");
     expect(keyInput().autocomplete).toBe("off");
     const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save key" });
@@ -210,6 +212,52 @@ describe("AI settings", () => {
     expect(text).not.toContain("schema");
     expect(text).toContain("without streaming");
     expect(text).toContain("Can call tools");
+  });
+
+  it("tests the connection in the core without sending a key", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(true, [model("model-a")]),
+      test_provider_connection: () => ({ model: "model-a" }),
+    });
+    await openSettings();
+    expect(screen.getByText(/It generates no text/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toBe(
+      "The connection works: OpenAI accepted the API key and offers model-a.",
+    );
+    expect(calls.at(-1)).toEqual({
+      cmd: "test_provider_connection",
+      args: { provider: "openai" },
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows why the connection test failed and allows another test", async () => {
+    let attempts = 0;
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => settings(true, [model("model-a")]),
+      test_provider_connection: () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw "The connection test failed: the provider did not accept the API key.";
+        }
+        return { model: "model-a" };
+      },
+    });
+    await openSettings();
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "Test connection" });
+    fireEvent.click(button);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Testing…" }).disabled).toBe(true);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "The connection test failed: the provider did not accept the API key.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await screen.findByRole("status");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("shows when the settings cannot be loaded", async () => {

@@ -4,6 +4,10 @@
 //! leave the core: no command returns one, and the settings view only says
 //! whether a key is stored. The chosen model is not a secret and is kept in
 //! a small JSON file in the application data directory.
+//!
+//! The connection test (#18) reads the key from the Keychain each time,
+//! gives it to the provider's adapter in the core, and returns only the
+//! model it checked.
 
 use std::fs;
 use std::io;
@@ -11,7 +15,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use text2create_ai::{ModelDescriptor, StructuredOutput};
+use text2create_ai::{ModelDescriptor, ProviderError, StructuredOutput};
+use text2create_providers::openai::{self, OpenAi};
 
 use crate::secrets::{ApiKey, SecretStore};
 
@@ -27,21 +32,21 @@ pub struct ProviderEntry {
     pub id: &'static str,
     /// The name shown to the user.
     pub name: &'static str,
+    /// The base URL of the provider's API.
+    pub endpoint: String,
     /// The models that can be chosen, as described by the provider's
     /// adapter.
     pub models: Vec<ModelDescriptor>,
 }
 
-/// The providers whose keys can be stored.
-///
-/// Model descriptors belong to the provider adapters (ADR-0020). The OpenAI
-/// adapter (#18) does not exist yet, so OpenAI lists no models until it adds
-/// them; no model data is assumed here.
+/// The providers whose keys can be stored, with the models that their
+/// adapters describe (ADR-0020, ADR-0022).
 pub fn providers() -> Vec<ProviderEntry> {
     vec![ProviderEntry {
         id: "openai",
         name: "OpenAI",
-        models: Vec::new(),
+        endpoint: openai::ENDPOINT.to_owned(),
+        models: openai::models(),
     }]
 }
 
@@ -96,6 +101,13 @@ impl From<&ModelDescriptor> for ModelView {
 #[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub provider: String,
+    pub model: String,
+}
+
+/// A successful connection test.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ConnectionTest {
+    /// The model that the provider offers to the stored key.
     pub model: String,
 }
 
@@ -193,6 +205,34 @@ impl AiSettingsService {
         self.view()
     }
 
+    /// Prepares a connection test of a provider: reads its key from the
+    /// Keychain, which is asked every time, and chooses the model to check,
+    /// the chosen one if it belongs to the provider and its first model
+    /// otherwise. Afterwards the key is only in the adapter's request
+    /// header.
+    pub fn connection_test(&self, provider: &str) -> Result<(OpenAi, String), String> {
+        let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
+        let model = self
+            .read_choice()
+            .filter(|c| c.provider == provider.id && self.model(provider.id, &c.model).is_some())
+            .map(|c| c.model)
+            .or_else(|| provider.models.first().map(|m| m.id.clone()))
+            .ok_or("No models are available for this provider.")?;
+        let key = self
+            .store
+            .load(provider.id)
+            .map_err(|failure| {
+                format!("The API key could not be read from the Keychain ({failure}).")
+            })?
+            .ok_or_else(|| format!("No API key is stored for {}.", provider.name))?;
+        let adapter = match provider.id {
+            "openai" => OpenAi::with_endpoint(&provider.endpoint, key.expose()),
+            _ => return Err("The connection to this provider cannot be tested.".to_owned()),
+        };
+        drop(key);
+        Ok((adapter.map_err(|e| connection_failed(&e))?, model))
+    }
+
     fn provider(&self, id: &str) -> Option<&ProviderEntry> {
         self.providers.iter().find(|p| p.id == id)
     }
@@ -233,6 +273,19 @@ fn lock(state: &AiSettingsState) -> Result<std::sync::MutexGuard<'_, AiSettingsS
         .map_err(|_| "The settings are unavailable.".to_owned())
 }
 
+fn connection_failed(error: &ProviderError) -> String {
+    format!("The connection test failed: {error}.")
+}
+
+/// Checks a model with a prepared adapter.
+async fn check_connection(adapter: OpenAi, model: String) -> Result<ConnectionTest, String> {
+    adapter
+        .check_connection(&model)
+        .await
+        .map_err(|e| connection_failed(&e))?;
+    Ok(ConnectionTest { model })
+}
+
 #[tauri::command]
 pub fn ai_settings(state: tauri::State<'_, AiSettingsState>) -> Result<AiSettingsView, String> {
     lock(&state)?.view()
@@ -268,10 +321,23 @@ pub fn select_model(
     lock(&state)?.select_model(&provider, &model)
 }
 
+/// Tests that the provider accepts the stored key and offers the model.
+/// The key is read in the core and is never returned. The settings are not
+/// locked while the provider answers.
+#[tauri::command]
+pub async fn test_provider_connection(
+    state: tauri::State<'_, AiSettingsState>,
+    provider: String,
+) -> Result<ConnectionTest, String> {
+    let (adapter, model) = lock(&state)?.connection_test(&provider)?;
+    check_connection(adapter, model).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::secrets::memory::MemoryStore;
+    use text2create_providers::test_server::{Reply, TestServer};
 
     const KEY: &str = "sk-test-KNOWN-KEY-4f9c2a7e1b";
     const OTHER_KEY: &str = "sk-test-OTHER-KEY-8d3e6f0a5c";
@@ -312,11 +378,13 @@ mod tests {
             ProviderEntry {
                 id: "openai",
                 name: "OpenAI",
+                endpoint: openai::ENDPOINT.to_owned(),
                 models: vec![model("model-a"), model("model-b")],
             },
             ProviderEntry {
                 id: "other",
                 name: "Other",
+                endpoint: "https://other.example/v1".to_owned(),
                 models: vec![model("model-c")],
             },
         ]
@@ -475,11 +543,224 @@ mod tests {
     }
 
     #[test]
-    fn the_application_lists_openai_without_assumed_models() {
+    fn the_application_lists_openai_with_the_models_of_its_adapter() {
         let providers = providers();
         assert_eq!(providers.len(), 1);
         assert_eq!((providers[0].id, providers[0].name), ("openai", "OpenAI"));
-        assert!(providers[0].models.is_empty());
+        assert_eq!(providers[0].endpoint, "https://api.openai.com/v1");
+        assert_eq!(providers[0].models, openai::models());
+        assert!(!providers[0].models.is_empty());
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// The application's providers, with OpenAI at a local test server.
+    fn openai_at(server: &TestServer) -> Vec<ProviderEntry> {
+        let mut providers = providers();
+        providers[0].endpoint = server.url().to_owned();
+        providers.extend(test_providers().into_iter().skip(1));
+        providers
+    }
+
+    fn test_connection(
+        service: &AiSettingsService,
+        provider: &str,
+    ) -> Result<ConnectionTest, String> {
+        let (adapter, model) = service.connection_test(provider)?;
+        block_on(check_connection(adapter, model))
+    }
+
+    #[test]
+    fn the_connection_test_uses_the_stored_key_and_the_chosen_model() {
+        let dir = TempDir::new("connection");
+        let model_reply =
+            |id: &str| Reply::json(200, &format!(r#"{{"id":"{id}","object":"model"}}"#));
+        let server = TestServer::start(vec![
+            model_reply("gpt-6.3-astra"),
+            model_reply("gpt-6.1-terra"),
+            Reply::json(
+                401,
+                &format!(
+                    r#"{{"error":{{"message":"Incorrect API key provided: {OTHER_KEY}","code":"invalid_api_key"}}}}"#
+                ),
+            ),
+        ]);
+        let (service, _) = service_with(&dir, openai_at(&server));
+
+        assert_eq!(
+            test_connection(&service, "openai").unwrap_err(),
+            "No API key is stored for OpenAI."
+        );
+        service.save_key("openai", key(KEY)).unwrap();
+        // Without a choice, the provider's first model is checked.
+        assert_eq!(
+            test_connection(&service, "openai").unwrap(),
+            ConnectionTest {
+                model: "gpt-6.3-astra".to_owned()
+            }
+        );
+        service.select_model("openai", "gpt-6.1-terra").unwrap();
+        let result = test_connection(&service, "openai").unwrap();
+        assert_eq!(result.model, "gpt-6.1-terra");
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("KNOWN-KEY")
+        );
+
+        // A replaced key is used at once, and the provider's message about
+        // it is not shown.
+        service.save_key("openai", key(OTHER_KEY)).unwrap();
+        let error = test_connection(&service, "openai").unwrap_err();
+        assert_eq!(
+            error,
+            "The connection test failed: the provider did not accept the API key."
+        );
+        assert!(!error.contains("OTHER-KEY"));
+
+        // A removed key is gone at once: nothing is sent.
+        service.remove_key("openai").unwrap();
+        assert_eq!(
+            test_connection(&service, "openai").unwrap_err(),
+            "No API key is stored for OpenAI."
+        );
+
+        let requests = server.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/models/gpt-6.3-astra",
+                "/v1/models/gpt-6.1-terra",
+                "/v1/models/gpt-6.1-terra"
+            ]
+        );
+        let keys: Vec<_> = requests.iter().map(|r| r.header("authorization")).collect();
+        let first = format!("Bearer {KEY}");
+        let second = format!("Bearer {OTHER_KEY}");
+        assert_eq!(keys, [Some(&*first), Some(&*first), Some(&*second)]);
+    }
+
+    /// A manual test against the real OpenAI API, never run in CI. It reads
+    /// the key that the application saved in the login keychain and sends a
+    /// connection test and three small requests, which cost a few tokens.
+    /// See DEVELOPMENT.md, "Testing the OpenAI adapter".
+    #[test]
+    #[ignore = "needs an OpenAI API key saved by the application and network access"]
+    fn openai_live_requests() {
+        use text2create_ai::{
+            Cancellation, ChatRequest, JsonOutput, Limits, Message, OutputFormat,
+        };
+
+        let store = crate::secrets::system_store("io.github.ensarsnr.text2create");
+        let key = store
+            .load("openai")
+            .expect("the Keychain can be read")
+            .expect("an OpenAI key is saved in the AI settings of the application");
+        let adapter = OpenAi::new(key.expose()).unwrap();
+        drop(key);
+        let model = std::env::var("T2C_OPENAI_MODEL").unwrap_or_else(|_| "gpt-6-luna".to_owned());
+        let request = |text: &str, output| ChatRequest {
+            model: model.clone(),
+            system: Some("Answer as briefly as possible.".to_owned()),
+            messages: vec![Message::user(text)],
+            output,
+            max_output_tokens: 2_000,
+        };
+        block_on(async {
+            adapter.check_connection(&model).await.unwrap();
+            println!("connection test: {model} is available");
+
+            let mut pieces = 0;
+            let response = text2create_ai::run(
+                &adapter,
+                &request("Reply with the word ready.", OutputFormat::Text),
+                Limits::default(),
+                &Cancellation::new(),
+                |_| pieces += 1,
+            )
+            .await
+            .unwrap();
+            println!(
+                "text: {:?} in {pieces} pieces, {:?}, {:?}",
+                response.text, response.finish, response.usage
+            );
+            assert!(!response.text.is_empty());
+
+            #[derive(serde::Deserialize, Debug)]
+            #[serde(deny_unknown_fields)]
+            #[allow(dead_code)]
+            struct Answer {
+                capital: String,
+            }
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": { "capital": { "type": "string" } },
+                "required": ["capital"],
+                "additionalProperties": false,
+            });
+            let output = OutputFormat::Json(JsonOutput {
+                name: "answer".to_owned(),
+                schema,
+                require_schema: true,
+            });
+            let response = text2create_ai::run(
+                &adapter,
+                &request("What is the capital of France?", output),
+                Limits::default(),
+                &Cancellation::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            println!("json: {:?}", response.json::<Answer>().unwrap());
+
+            let cancel = Cancellation::new();
+            let result = text2create_ai::run(
+                &adapter,
+                &request(
+                    "Count from 1 to 300, one number per line.",
+                    OutputFormat::Text,
+                ),
+                Limits::default(),
+                &cancel,
+                |_| cancel.cancel(),
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), ProviderError::Cancelled);
+            println!("cancelled after the first piece of text");
+        });
+    }
+
+    #[test]
+    fn connection_tests_of_unknown_providers_or_without_the_keychain_fail_clearly() {
+        let dir = TempDir::new("connection-errors");
+        let server = TestServer::start(Vec::new());
+        let (service, store) = service_with(&dir, openai_at(&server));
+        service.save_key("other", key(KEY)).unwrap();
+        for provider in ["", "OpenAI", KEY] {
+            assert_eq!(
+                service.connection_test(provider).unwrap_err(),
+                UNKNOWN_PROVIDER
+            );
+        }
+        assert_eq!(
+            service.connection_test("other").unwrap_err(),
+            "The connection to this provider cannot be tested."
+        );
+        service.save_key("openai", key(KEY)).unwrap();
+        store.0.lock().unwrap().fail = Some(-25293);
+        assert_eq!(
+            service.connection_test("openai").unwrap_err(),
+            "The API key could not be read from the Keychain (Keychain error -25293)."
+        );
+        assert!(server.requests().is_empty());
     }
 
     /// The test key appears in no result, error, or file of any operation.

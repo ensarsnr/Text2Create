@@ -1,0 +1,21 @@
+//! Adapters for AI providers (ADR-0020, ADR-0022).
+//!
+//! Each adapter implements [`text2create_ai::Provider`] for one provider's
+//! HTTP API. All of them use one HTTP client (`reqwest` over rustls), which
+//! only speaks HTTPS, follows no redirects, and is limited in time and size;
+//! this crate has no Tauri dependency.
+//!
+//! Adapters receive an API key when they are created and keep it only in a
+//! sensitive request header. They never put it into errors, events, or
+//! debug output, and they never pass a provider's error message on.
+//!
+//! The `test-server` feature provides the `test_server` module, a local HTTP server
+//! with scripted replies, so that adapters and their callers are tested
+//! without a network connection or API key.
+
+mod http;
+pub mod openai;
+mod sse;
+
+#[cfg(any(test, feature = "test-server"))]
+pub mod test_server;

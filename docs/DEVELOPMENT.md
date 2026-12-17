@@ -19,6 +19,7 @@ The repository contains a minimal desktop application skeleton: a Tauri 2 shell,
 │   ├── crates/
 │   │   ├── text2create-ai/     Provider-neutral AI model interface (no Tauri dependency)
 │   │   ├── text2create-ir/     Project IR v1 library (no Tauri dependency)
+│   │   ├── text2create-providers/  AI provider adapters over HTTP (no Tauri dependency)
 │   │   └── text2create-store/  SQLite project persistence (no Tauri dependency)
 │   ├── permissions/      Generated command permissions (do not edit)
 │   ├── icons/            Application icons (Tauri template placeholders)
@@ -98,6 +99,22 @@ Provider API keys are stored in the login keychain ([ADR-0021](DECISIONS.md#adr-
 8. Repeat steps 2 to 6 with the bundled application (`npm run tauri -- build --bundles app`). After a rebuild, macOS may ask whether the new build may access an existing item, because unsigned builds have a different identity.
 
 Never use a real API key for these tests.
+
+## Testing the OpenAI Adapter
+
+The automated tests of the OpenAI adapter ([ADR-0022](DECISIONS.md#adr-0022-openai-adapter-and-http-client)) use a local server with scripted replies and never reach OpenAI. Check the real API by hand after changes to `src-tauri/crates/text2create-providers` or the connection test. These steps need a real OpenAI API key and send a few small requests, which OpenAI bills.
+
+1. Start the application with `npm run tauri dev`, open **AI settings**, and save the key. Use a key of a project with a low spending limit.
+2. Select **Test connection**. The screen reports that OpenAI accepted the key and offers the chosen model (or the first one). Then choose each model in turn and test again.
+3. Replace the key with an invalid one, for example `sk-test-not-a-real-key`, and test again. The screen says that the provider did not accept the API key, without repeating the key. Save the real key again.
+4. Run the ignored live test, which reads the key from the Keychain, runs a connection test, streams a short text answer, requests schema-constrained JSON, and cancels a request after its first piece of text. Set `T2C_OPENAI_MODEL` to test another model than `gpt-6-luna`. macOS may ask whether the test may read the key.
+
+   ```sh
+   cd src-tauri && cargo test --lib openai_live_requests -- --ignored --nocapture
+   ```
+
+5. Remove the key in **AI settings** and test again: the test is not offered without a stored key.
+6. Repeat steps 1 to 3 with the bundled application (`npm run tauri -- build --bundles app`).
 
 ## Building
 
