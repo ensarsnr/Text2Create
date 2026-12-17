@@ -113,7 +113,7 @@ Expected responsibilities:
 - Handling errors, timeouts, rate limits, and cancellation
 - Keeping API keys out of the frontend and out of logs
 
-The interface is specified in [ADR-0020](DECISIONS.md#adr-0020-ai-provider-interface-and-http-transport) and implemented by the `text2create-ai` crate (`src-tauri/crates/text2create-ai`, no Tauri dependency): an object-safe `Provider` trait that answers chat requests with a stream of events, static capability descriptors that are checked before a request is sent, one error model, time limits and cancellation applied by the caller, strict parsing of structured output, and a scripted fake provider for tests. Adapters call provider HTTP APIs directly rather than through SDKs. No adapter exists yet (#18, #19), and the application does not use the crate yet.
+The interface is specified in [ADR-0020](DECISIONS.md#adr-0020-ai-provider-interface-and-http-transport) and implemented by the `text2create-ai` crate (`src-tauri/crates/text2create-ai`, no Tauri dependency): an object-safe `Provider` trait that answers chat requests with a stream of events, static capability descriptors that are checked before a request is sent, one error model, time limits and cancellation applied by the caller, strict parsing of structured output, and a scripted fake provider for tests. Adapters call provider HTTP APIs directly rather than through SDKs. No adapter exists yet (#18, #19). The application uses the model descriptors for its AI settings, where users store provider API keys in the macOS Keychain and choose a model ([ADR-0021](DECISIONS.md#adr-0021-api-keys-in-the-macos-keychain)).
 
 **Open:** how to evaluate output quality across providers.
 
@@ -171,7 +171,7 @@ Storage, confinement to the project directory, content digests with provenance, 
 
 ## Cross-Cutting Concerns
 
-- **Security:** see [SECURITY.md](../SECURITY.md). Secrets stored in the macOS Keychain (Proposal). External content and model output treated as untrusted.
+- **Security:** see [SECURITY.md](../SECURITY.md). Provider API keys are stored in the macOS Keychain and never returned to the frontend ([ADR-0021](DECISIONS.md#adr-0021-api-keys-in-the-macos-keychain)). External content and model output treated as untrusted.
 - **Observability:** structured local logs without secrets or sensitive project content by default.
 - **Error handling:** failures surfaced to the user with enough context to act on them.
 - **Testing:** unit tests for core logic and integration tests for tool adapters, with external tools mocked where they are unavailable in CI.

@@ -15,6 +15,10 @@ fn main() {
             "roll_back_project",
             "cancel_project_rollback",
             "recover_project_rollback",
+            "ai_settings",
+            "save_provider_key",
+            "remove_provider_key",
+            "select_model",
         ]),
     ))
     .expect("failed to run tauri-build");

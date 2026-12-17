@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { AiSettingsScreen } from "./AiSettingsScreen";
 import type { ProjectView } from "./api";
 import { ProjectWorkspace } from "./ProjectWorkspace";
 import { StartScreen } from "./StartScreen";
 
 export default function App() {
   const [project, setProject] = useState<ProjectView | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   if (!isTauri()) {
     return (
@@ -27,5 +29,8 @@ export default function App() {
       />
     );
   }
-  return <StartScreen onOpen={setProject} />;
+  if (settingsOpen) {
+    return <AiSettingsScreen onBack={() => setSettingsOpen(false)} />;
+  }
+  return <StartScreen onOpen={setProject} onSettings={() => setSettingsOpen(true)} />;
 }

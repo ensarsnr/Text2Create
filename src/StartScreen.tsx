@@ -51,9 +51,11 @@ type ListState =
 interface Props {
   /** Called with a project that was created or opened. */
   onOpen: (project: ProjectView) => void;
+  /** Opens the AI settings. */
+  onSettings: () => void;
 }
 
-export function StartScreen({ onOpen }: Props) {
+export function StartScreen({ onOpen, onSettings }: Props) {
   const [list, setList] = useState<ListState>({ kind: "loading" });
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -111,7 +113,11 @@ export function StartScreen({ onOpen }: Props) {
 
   return (
     <div className="app">
-      <TopBar />
+      <TopBar>
+        <button type="button" onClick={onSettings} disabled={busy}>
+          AI settings
+        </button>
+      </TopBar>
       <main className="page">
         <header className="intro">
           <h1>Your projects</h1>

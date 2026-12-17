@@ -335,6 +335,21 @@ textarea {
   min-height: 80px;
 }
 
+select {
+  font: inherit;
+  color: inherit;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+select:focus-visible {
+  outline-offset: 0;
+  border-color: var(--accent);
+}
+
 .counter {
   align-self: flex-end;
 }

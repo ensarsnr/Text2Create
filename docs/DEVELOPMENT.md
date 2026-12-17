@@ -79,6 +79,26 @@ To add a command:
 
 Grant a `core:*` permission only when the frontend actually uses that API, and explain why in the pull request.
 
+## Testing the macOS Keychain
+
+Provider API keys are stored in the login keychain ([ADR-0021](DECISIONS.md#adr-0021-api-keys-in-the-macos-keychain)). The automated tests use an in-memory store. Check the real Keychain by hand after changes to `src-tauri/src/secrets.rs` or the AI settings.
+
+1. Run the ignored round-trip test, which saves, replaces, reads, and deletes an item with the service `io.github.ensarsnr.text2create.manual-test`. macOS may ask for permission.
+
+   ```sh
+   cd src-tauri && cargo test --lib keychain_round_trip -- --ignored
+   ```
+
+2. Start the application with `npm run tauri dev` and open **AI settings** on the start screen.
+3. Enter a test key, for example `sk-test-not-a-real-key`, and select **Save key**. The status changes to "API key stored in the Keychain", and the input is cleared.
+4. In Keychain Access, search for `Text2Create`. One item, `Text2Create API key (openai)`, exists with the account `openai` and the service `io.github.ensarsnr.text2create`. Alternatively, run `security find-generic-password -s io.github.ensarsnr.text2create -a openai`, which shows the item without the key.
+5. Save another test key with **Replace key**. The Keychain still has one item.
+6. Select **Remove key** and confirm. The status changes to "No API key stored", and the item is gone from Keychain Access at once.
+7. Check that the key was not written anywhere else: `grep -r sk-test-not-a-real-key ~/Library/Application\ Support/io.github.ensarsnr.text2create` finds nothing.
+8. Repeat steps 2 to 6 with the bundled application (`npm run tauri -- build --bundles app`). After a rebuild, macOS may ask whether the new build may access an existing item, because unsigned builds have a different identity.
+
+Never use a real API key for these tests.
+
 ## Building
 
 ```sh

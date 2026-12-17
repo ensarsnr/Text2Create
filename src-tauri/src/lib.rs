@@ -1,6 +1,8 @@
 //! Text2Create application core.
 
+mod ai_settings;
 mod projects;
+mod secrets;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -37,6 +39,17 @@ pub fn run() {
                 .app_data_dir()?
                 .join(projects::PROJECTS_DIRECTORY);
             app.manage::<projects::ProjectState>(Mutex::new(projects::ProjectService::new(root)));
+            // Provider API keys go to the Keychain under the bundle
+            // identifier; only the model choice is written to the data
+            // directory (ADR-0021).
+            let store = secrets::system_store(&app.config().identifier);
+            app.manage::<ai_settings::AiSettingsState>(Mutex::new(
+                ai_settings::AiSettingsService::new(
+                    store,
+                    app.path().app_data_dir()?,
+                    ai_settings::providers(),
+                ),
+            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -51,6 +64,10 @@ pub fn run() {
             projects::roll_back_project,
             projects::cancel_project_rollback,
             projects::recover_project_rollback,
+            ai_settings::ai_settings,
+            ai_settings::save_provider_key,
+            ai_settings::remove_provider_key,
+            ai_settings::select_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");
