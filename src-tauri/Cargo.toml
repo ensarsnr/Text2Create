@@ -45,3 +45,5 @@ rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"
 text2create-providers = { path = "crates/text2create-providers", features = ["test-server"] }
 # Runs the asynchronous connection test in tests. Already used by Tauri.
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+# The scripted fake provider, for tests of the AI request commands.
+text2create-ai = { path = "crates/text2create-ai", features = ["fake"] }
