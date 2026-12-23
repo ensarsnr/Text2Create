@@ -10,6 +10,7 @@ import {
 } from "./api";
 import { DateText } from "./DateText";
 import { HistoryPanel, InterruptedRollback } from "./HistoryPanel";
+import { ProjectComposer } from "./ProjectComposer";
 import { TopBar } from "./TopBar";
 import {
   OWNERSHIP,
@@ -90,6 +91,10 @@ export function ProjectWorkspace({ project, onChanged, onClosed }: Props) {
       )}
       {project.interrupted_rollback && (
         <InterruptedRollback files={project.interrupted_rollback} onChanged={onChanged} />
+      )}
+
+      {!project.interrupted_rollback && (
+        <ProjectComposer key={project.id} project={project} onChanged={onChanged} />
       )}
 
       <section className="panel" aria-labelledby="requirements-title">
