@@ -284,6 +284,19 @@ export function selectModel(provider: string, model: string): Promise<AiSettings
   return invoke<AiSettings>("select_model", { provider, model });
 }
 
+/** A successful connection test: the model that the provider offers to the stored key. */
+export interface ConnectionTest {
+  model: string;
+}
+
+/**
+ * Tests the connection to a provider with its API key from the Keychain. The
+ * key is read and used in the Rust core only; it is not sent or returned here.
+ */
+export function testProviderConnection(provider: string): Promise<ConnectionTest> {
+  return invoke<ConnectionTest>("test_provider_connection", { provider });
+}
+
 /** The message of a rejected command. Rust commands reject with a string. */
 export function errorMessage(error: unknown): string {
   if (typeof error === "string") return error;

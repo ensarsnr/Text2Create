@@ -36,7 +36,7 @@ Text2Create is intended to execute AI-planned operations on a user's machine. Th
 ### Secret Management
 
 - Secrets (API keys, tokens, passwords, private keys) must never be committed to the repository, including in tests, examples, fixtures, screenshots, or logs.
-- At runtime, secrets are stored in the operating system's secure storage, not in plain-text configuration files or the project database. Provider API keys are kept in the macOS Keychain ([ADR-0021](docs/DECISIONS.md#adr-0021-api-keys-in-the-macos-keychain)).
+- At runtime, secrets are stored in the operating system's secure storage, not in plain-text configuration files or the project database. Provider API keys are kept in the macOS Keychain ([ADR-0021](docs/DECISIONS.md#adr-0021-api-keys-in-the-macos-keychain)) and are only used in the Rust core, in requests to the provider's HTTPS endpoint, which follow no redirects ([ADR-0022](docs/DECISIONS.md#adr-0022-openai-adapter-and-http-client)). Messages from providers are not shown, because they can repeat part of a key.
 - Secrets must never be sent to the frontend, written to logs, included in AI prompts, or stored in the Project IR.
 - If a secret is committed accidentally, treat it as compromised: revoke and rotate it immediately. Removing it from Git history alone is not sufficient.
 

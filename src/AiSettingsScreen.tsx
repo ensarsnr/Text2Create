@@ -1,6 +1,7 @@
 // Provider API keys and the model choice (#17, ADR-0021). A key is sent to
 // the Rust core once, when it is saved, and is kept only in the macOS
-// Keychain; this screen never receives it back and does not store it.
+// Keychain; this screen never receives it back and does not store it. The
+// connection test (#18) runs in the core with the stored key.
 
 import { useEffect, useState } from "react";
 import {
@@ -9,6 +10,7 @@ import {
   removeProviderKey,
   saveProviderKey,
   selectModel,
+  testProviderConnection,
   type AiSettings,
   type ModelInfo,
   type ProviderInfo,
@@ -115,6 +117,7 @@ function ProviderKey({
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
 
@@ -131,6 +134,24 @@ function ProviderKey({
       setError(`The API key was not saved. ${errorMessage(e)}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function test() {
+    setBusy(true);
+    setTesting(true);
+    setError(null);
+    setDone(null);
+    try {
+      const result = await testProviderConnection(provider.id);
+      setDone(
+        `The connection works: ${provider.name} accepted the API key and offers ${result.model}.`,
+      );
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+      setTesting(false);
     }
   }
 
@@ -190,6 +211,11 @@ function ProviderKey({
               Remove key
             </button>
           )}
+          {provider.key_stored && (
+            <button type="button" onClick={() => void test()} disabled={busy}>
+              {testing ? "Testing…" : "Test connection"}
+            </button>
+          )}
         </div>
       </form>
       {confirmRemove && (
@@ -208,9 +234,12 @@ function ProviderKey({
           </div>
         </div>
       )}
-      <p className="muted small">
-        Testing the connection is not available yet: it needs the {provider.name} adapter.
-      </p>
+      {provider.key_stored && (
+        <p className="muted small">
+          The connection test asks {provider.name} with the stored key whether it offers the chosen
+          model, or its first model if none is chosen. It generates no text.
+        </p>
+      )}
       {error && (
         <p role="alert" className="message error">
           {error}

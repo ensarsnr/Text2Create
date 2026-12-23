@@ -18,6 +18,7 @@
     "allow-ai-settings",
     "allow-save-provider-key",
     "allow-remove-provider-key",
-    "allow-select-model"
+    "allow-select-model",
+    "allow-test-provider-connection"
   ]
 }

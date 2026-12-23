@@ -19,6 +19,7 @@ fn main() {
             "save_provider_key",
             "remove_provider_key",
             "select_model",
+            "test_provider_connection",
         ]),
     ))
     .expect("failed to run tauri-build");
