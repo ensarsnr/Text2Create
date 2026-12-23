@@ -1,0 +1,11 @@
+{
+  "description": "Create an online shop website for my handmade candles, with a product gallery and a payment page.",
+  "expect": { "supported": false, "domains": [] },
+  "answer": {
+    "supported": false,
+    "domains": [],
+    "unsupported_reason": "This is a website, and Text2Create does not support web development yet.",
+    "requirements": [],
+    "open_questions": []
+  }
+}

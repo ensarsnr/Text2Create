@@ -22,6 +22,7 @@ fn main() {
             "test_provider_connection",
             "run_ai_request",
             "cancel_ai_request",
+            "extract_requirements",
         ]),
     ))
     .expect("failed to run tauri-build");

@@ -12,6 +12,8 @@ import {
   type AiResult,
   cancelAiRequest,
   errorMessage,
+  type Extraction,
+  extractRequirements,
   isAiFailure,
   runAiRequest,
 } from "./api";
@@ -104,5 +106,33 @@ describe("AI requests", () => {
 
     await expect(cancelAiRequest("request-3")).resolves.toBe(true);
     expect(calls).toEqual([{ cmd: "cancel_ai_request", args: { id: "request-3" } }]);
+  });
+
+  it("extracts requirements for the open project with an event channel", async () => {
+    const extraction: Extraction = {
+      outcome: "unsupported",
+      domains: [],
+      reason: "This is a website, which is not supported yet.",
+    };
+    const calls: { cmd: string; args: InvokeArgs | undefined }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      const events = (args as { events: Channel<AiEvent> }).events;
+      events.onmessage({ type: "started", provider: "openai", model: "model-a" });
+      return extraction;
+    });
+    const received: AiEvent[] = [];
+
+    await expect(
+      extractRequirements("request-4", "project-1", "An online shop", (e) => received.push(e)),
+    ).resolves.toEqual(extraction);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("extract_requirements");
+    const args = calls[0].args as Record<string, unknown>;
+    expect(Object.keys(args).sort()).toEqual(["description", "events", "id", "project"]);
+    expect(args.project).toBe("project-1");
+    expect(args.description).toBe("An online shop");
+    expect(received).toEqual([{ type: "started", provider: "openai", model: "model-a" }]);
   });
 });

@@ -1,0 +1,65 @@
+{
+  "description": "Build a fan controller for my greenhouse with an ESP32. It must switch a 12 V fan on when the temperature goes above a threshold that I can set, and off again when it falls below it. Show the current temperature on a small display. It should run from a 12 V supply.",
+  "expect": { "supported": true, "domains": ["electronics", "embedded"], "min_requirements": 3, "min_open_questions": 1 },
+  "answer": {
+    "supported": true,
+    "domains": ["embedded", "electronics"],
+    "unsupported_reason": null,
+    "requirements": [
+      {
+        "kind": "functional",
+        "priority": "must",
+        "title": "Switch the fan by temperature",
+        "statement": "The controller switches the 12 V fan on when the measured temperature rises above the threshold and off when it falls below it.",
+        "origin": "user",
+        "quote": "It must switch a 12 V fan on when the temperature goes above a threshold that I can set, and off again when it falls below it.",
+        "rationale": null,
+        "acceptance": ["The fan turns on within a few seconds after the temperature exceeds the threshold.", "The fan turns off after the temperature falls below the threshold."]
+      },
+      {
+        "kind": "interface",
+        "priority": "must",
+        "title": "Adjustable threshold",
+        "statement": "The user can set the temperature threshold.",
+        "origin": "user",
+        "quote": "a threshold that I can set",
+        "rationale": null,
+        "acceptance": []
+      },
+      {
+        "kind": "interface",
+        "priority": "must",
+        "title": "Temperature display",
+        "statement": "A small display shows the current temperature.",
+        "origin": "user",
+        "quote": "Show the current temperature on a small display.",
+        "rationale": null,
+        "acceptance": ["The display shows the temperature and updates at least every 10 seconds."]
+      },
+      {
+        "kind": "constraint",
+        "priority": "should",
+        "title": "12 V supply",
+        "statement": "The controller runs from the same 12 V supply as the fan.",
+        "origin": "user",
+        "quote": "It should run from a 12 V\nsupply.",
+        "rationale": null,
+        "acceptance": []
+      },
+      {
+        "kind": "safety",
+        "priority": "must",
+        "title": "Fan driver protection",
+        "statement": "The fan is switched through a driver stage with protection against the voltage spike of the motor, not directly by an ESP32 pin.",
+        "origin": "inferred",
+        "quote": null,
+        "rationale": "An ESP32 pin cannot supply the current of a 12 V fan, and the motor's inductive spike can damage the circuit.",
+        "acceptance": []
+      }
+    ],
+    "open_questions": [
+      { "question": "How much current does the fan draw?", "reason": "It decides which switching part is needed." },
+      { "question": "How do you want to set the threshold: with buttons, a knob, or over Wi-Fi?", "reason": "It changes the parts and the firmware." }
+    ]
+  }
+}

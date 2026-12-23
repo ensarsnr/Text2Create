@@ -3948,6 +3948,7 @@ dependencies = [
  "text2create-ir",
  "text2create-providers",
  "text2create-store",
+ "text2create-understand",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4001,6 +4002,18 @@ dependencies = [
  "text2create-ir",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "text2create-understand"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "text2create-ai",
+ "text2create-ir",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

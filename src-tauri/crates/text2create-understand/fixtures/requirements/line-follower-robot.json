@@ -1,0 +1,52 @@
+{
+  "description": "I want a small two-wheeled robot that follows a black line on the floor and stops when something is in front of it. It should use an Arduino Nano and run on AA batteries.",
+  "expect": { "supported": true, "domains": ["robotics"], "min_requirements": 3, "min_open_questions": 0 },
+  "answer": {
+    "supported": true,
+    "domains": ["robotics", "embedded", "electronics", "robotics"],
+    "unsupported_reason": null,
+    "requirements": [
+      {
+        "kind": "functional",
+        "priority": "must",
+        "title": "Follow a black line",
+        "statement": "The robot follows a black line on the floor.",
+        "origin": "user",
+        "quote": "follows a black line on the floor",
+        "rationale": null,
+        "acceptance": []
+      },
+      {
+        "kind": "safety",
+        "priority": "must",
+        "title": "Stop for obstacles",
+        "statement": "The robot stops when an object is in front of it.",
+        "origin": "user",
+        "quote": "stops when something is in front of it",
+        "rationale": null,
+        "acceptance": ["The robot stops before touching an object placed on the line."]
+      },
+      {
+        "kind": "constraint",
+        "priority": "must",
+        "title": "Arduino Nano",
+        "statement": "The robot is controlled by an Arduino Nano.",
+        "origin": "user",
+        "quote": "It should use an Arduino Nano",
+        "rationale": null,
+        "acceptance": []
+      },
+      {
+        "kind": "constraint",
+        "priority": "should",
+        "title": "AA batteries",
+        "statement": "The robot runs on AA batteries.",
+        "origin": "user",
+        "quote": "run on AA batteries",
+        "rationale": null,
+        "acceptance": []
+      }
+    ],
+    "open_questions": []
+  }
+}

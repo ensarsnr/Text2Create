@@ -1,0 +1,26 @@
+{
+  "description": "Bitkilerimi otomatik sulayan bir şey yapmak istiyorum. Toprak kuruyunca su versin.",
+  "expect": { "supported": true, "domains": ["electronics", "embedded"], "min_requirements": 1, "min_open_questions": 2 },
+  "answer": {
+    "supported": true,
+    "domains": ["electronics", "embedded"],
+    "unsupported_reason": null,
+    "requirements": [
+      {
+        "kind": "functional",
+        "priority": "must",
+        "title": "Toprak kuruyunca sulama",
+        "statement": "Sistem toprağın nemini ölçer ve toprak kuruduğunda bitkiyi sular.",
+        "origin": "user",
+        "quote": "Toprak kuruyunca su versin.",
+        "rationale": null,
+        "acceptance": ["Toprak nemi eşiğin altına düştüğünde sulama başlar."]
+      }
+    ],
+    "open_questions": [
+      { "question": "Kaç bitkiyi sulamak istiyorsunuz?", "reason": "Pompa ve boru sayısını belirler." },
+      { "question": "Su bir depodan mı yoksa musluktan mı gelecek?", "reason": "Pompa mı yoksa valf mi gerektiğini belirler." },
+      { "question": "Sistem pille mi yoksa prizden mi çalışmalı?", "reason": "Güç kaynağını ve enerji tasarrufu gereksinimini belirler." }
+    ]
+  }
+}

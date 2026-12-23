@@ -401,6 +401,51 @@ impl ProjectService {
         view(project)
     }
 
+    /// Checks that the project `id` is open and can be changed, before an AI
+    /// request whose result is applied to it is sent.
+    pub fn check_changeable(&self, id: &str) -> Result<(), String> {
+        let project = self.open_project(id)?;
+        if project
+            .interrupted_rollback()
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err(
+                "The project cannot be changed until its interrupted rollback is \
+                        recovered."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Applies a model's interpretation of the user's input to the project
+    /// `id`, which must still be open, and saves it. The change set comes from
+    /// validated model output; the source records the model.
+    pub fn apply_interpretation(
+        &mut self,
+        id: &str,
+        source: &Source,
+        changes: &ChangeSet,
+    ) -> Result<ProjectView, String> {
+        self.open_project(id)?;
+        self.pending = None;
+        let project = self.current.as_mut().ok_or("No project is open.")?;
+        project
+            .apply(source, changes, &mut self.clock, &mut self.ids)
+            .map_err(|e| e.to_string())?;
+        view(project)
+    }
+
+    /// The open project, if it is `id`.
+    fn open_project(&self, id: &str) -> Result<&OpenProject, String> {
+        match &self.current {
+            Some(project) if project.id().to_string() == id => Ok(project),
+            Some(_) => Err("Another project is open now. Nothing was changed.".to_owned()),
+            None => Err("No project is open.".to_owned()),
+        }
+    }
+
     /// The history of the open project, newest entry first. Entries that
     /// cannot be rolled back to are marked with the reason.
     pub fn history(&self) -> Result<HistoryView, String> {

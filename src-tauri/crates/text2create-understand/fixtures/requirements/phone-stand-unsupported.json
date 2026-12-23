@@ -1,0 +1,11 @@
+{
+  "description": "Design a 3D-printable stand for my phone that holds it at a 60 degree angle.",
+  "expect": { "supported": false, "domains": [] },
+  "answer": {
+    "supported": false,
+    "domains": [],
+    "unsupported_reason": "This is a mechanical design for 3D printing, which Text2Create does not support yet.",
+    "requirements": [],
+    "open_questions": []
+  }
+}

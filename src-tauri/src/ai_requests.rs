@@ -164,7 +164,7 @@ pub struct AiFailure {
 }
 
 impl AiFailure {
-    fn new(kind: &'static str, message: String) -> Self {
+    pub(crate) fn new(kind: &'static str, message: String) -> Self {
         Self {
             kind,
             message,
@@ -289,8 +289,23 @@ pub async fn execute(
     id: &str,
     input: AiRequestInput,
     limits: Limits,
-    mut send: impl FnMut(AiEvent) -> bool,
+    send: impl FnMut(AiEvent) -> bool,
 ) -> Result<AiResult, AiFailure> {
+    run_request(settings, running, id, input.into(), limits, send)
+        .await
+        .map(AiResult::from)
+}
+
+/// Runs a request of the core with the chosen model, like [`execute`], and
+/// returns the service's response. Used by the AI features.
+pub async fn run_request(
+    settings: &AiSettingsState,
+    running: &RunningRequests,
+    id: &str,
+    request: AiRequest,
+    limits: Limits,
+    mut send: impl FnMut(AiEvent) -> bool,
+) -> Result<AiResponse, AiFailure> {
     if !valid_id(id) {
         return Err(AiFailure::new(
             ErrorKind::InvalidRequest.as_str(),
@@ -304,7 +319,7 @@ pub async fn execute(
         let settings = settings.lock().map_err(|_| {
             AiFailure::new("unavailable", "The settings are unavailable.".to_owned())
         })?;
-        settings.prepare_request(input.into())?
+        settings.prepare_request(request)?
     };
     let cancel = guard.cancel.clone();
     if !send(AiEvent::Started {
@@ -323,7 +338,7 @@ pub async fn execute(
         })
         .await?;
     drop(guard);
-    Ok(response.into())
+    Ok(response)
 }
 
 /// Runs an AI request with the model chosen in the settings and streams its
