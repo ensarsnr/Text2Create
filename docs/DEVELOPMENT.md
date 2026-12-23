@@ -4,7 +4,7 @@ This guide explains how to set up, build, run, and check Text2Create locally.
 
 ## Current State
 
-The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). The core extracts requirements from a project description with the chosen AI model (#20), without a screen yet. No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
+The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). The core extracts requirements from a project description with the chosen AI model and refines them with clarification questions (#20, #21), without a screen yet. No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
 
 ## Repository Layout
 
@@ -117,9 +117,9 @@ The automated tests of the OpenAI adapter ([ADR-0022](DECISIONS.md#adr-0022-open
 5. Remove the key in **AI settings** and test again: the test is not offered without a stored key.
 6. Repeat steps 1 to 3 with the bundled application (`npm run tauri -- build --bundles app`).
 
-## Evaluating Requirement Extraction
+## Evaluating Requirement Extraction and Clarification
 
-The automated tests of requirement extraction ([ADR-0024](DECISIONS.md#adr-0024-requirement-extraction-and-the-understand-crate)) use hand-written answers. After changes to the prompt (`src-tauri/crates/text2create-understand/prompts/`), the schema, or the validation, or when a new model is added, evaluate the real model by hand. This sends one request per committed example in `src-tauri/crates/text2create-understand/fixtures/requirements/`, which OpenAI bills.
+The automated tests of requirement extraction and clarification ([ADR-0024](DECISIONS.md#adr-0024-requirement-extraction-and-the-understand-crate), [ADR-0025](DECISIONS.md#adr-0025-clarification-questions)) use hand-written answers. After changes to the prompt (`src-tauri/crates/text2create-understand/prompts/`), the schema, or the validation, or when a new model is added, evaluate the real model by hand. This sends one request per committed example in `src-tauri/crates/text2create-understand/fixtures/requirements/`, and one more for each example with open questions, which OpenAI bills.
 
 1. Save an OpenAI API key in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)).
 2. Run the ignored evaluation. Set `T2C_OPENAI_MODEL` to evaluate another model than `gpt-6-luna`.
@@ -128,7 +128,7 @@ The automated tests of requirement extraction ([ADR-0024](DECISIONS.md#adr-0024-
    cd src-tauri && cargo test --lib requirement_extraction_live_evaluation -- --ignored --nocapture
    ```
 
-3. Each example prints `pass` with the number of requirements, open questions, domains, and tokens, or `FAIL` with the reason: an expectation that is not met (supported or not, a domain, the least number of requirements or questions), an answer that the validation refuses, or a request that failed. Record the model, the prompt version, and the result in the pull request.
+3. For an example with open questions, the evaluation runs one clarification round that accepts every suggested default and skips the other questions, and applies its changes. Each example prints `pass` with the number of requirements, open questions, domains, clarification changes, and tokens, or `FAIL` with the reason: an expectation that is not met (supported or not, a domain, the least number of requirements or questions), an answer that the validation refuses, or a request that failed. Record the model, the prompt version, and the result in the pull request.
 
 ## Building
 

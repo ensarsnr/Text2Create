@@ -27,10 +27,10 @@ use text2create_ir::scalar::{Digest, Text};
 use text2create_ir::source::Source;
 
 /// The version of the prompt and schema. Changing either changes it.
-pub const PROMPT_VERSION: &str = "requirements-v1";
+pub const PROMPT_VERSION: &str = "requirements-v2";
 
 /// The instructions to the model, kept in the repository for review.
-pub const SYSTEM_PROMPT: &str = include_str!("../prompts/requirements-v1.md");
+pub const SYSTEM_PROMPT: &str = include_str!("../prompts/requirements-v2.md");
 
 /// The name of the structured output.
 const OUTPUT_NAME: &str = "project_requirements";
@@ -88,9 +88,9 @@ pub enum DescriptionError {
 /// broken, never the content of the answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the model's requirements cannot be used: {0}")]
-pub struct AnswerError(String);
+pub struct AnswerError(pub(crate) String);
 
-fn refuse<T>(reason: impl Into<String>) -> Result<T, AnswerError> {
+pub(crate) fn refuse<T>(reason: impl Into<String>) -> Result<T, AnswerError> {
     Err(AnswerError(reason.into()))
 }
 
@@ -168,18 +168,7 @@ impl Prompt {
     /// interpretation by `provider` and `model`, with the digests of the
     /// prompt and the answer's text.
     pub fn source(&self, provider: &str, model: &str, answer: &str) -> Result<Source, AnswerError> {
-        let provider = Text::<64>::try_from(provider.to_owned())
-            .or_else(|_| refuse("the provider identifier cannot be recorded"))?;
-        let model = Text::<128>::try_from(model.to_owned())
-            .or_else(|_| refuse("the model identifier cannot be recorded"))?;
-        Ok(Source::model_interpretation(
-            provider,
-            model,
-            ModelInvocation {
-                prompt_digest: self.digest.clone(),
-                response_digest: digest(answer.as_bytes()),
-            },
-        ))
+        model_source(&self.digest, provider, model, answer)
     }
 
     /// Validates the model's answer, the text of a complete response, and
@@ -264,7 +253,8 @@ pub enum Interpretation {
         /// Adds the requirements, each `proposed`.
         changes: ChangeSet,
         /// Missing or unclear information, most important first. Not stored
-        /// in the Project IR; the clarification flow (#21) asks them.
+        /// in the Project IR; the clarification flow asks them
+        /// ([`crate::clarification`]).
         open_questions: Vec<OpenQuestion>,
     },
     /// The project is not supported yet. Nothing is added to the project.
@@ -282,6 +272,9 @@ pub struct OpenQuestion {
     pub question: Text<500>,
     /// Why the answer matters.
     pub reason: Text<500>,
+    /// The answer the model suggests if the user does not know. It is only
+    /// shown to the user, never applied without the user's choice.
+    pub default: Option<Text<500>>,
 }
 
 /// The model's answer, as the schema describes it.
@@ -317,16 +310,21 @@ enum OriginAnswer {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct QuestionAnswer {
+pub(crate) struct QuestionAnswer {
     question: String,
     reason: String,
+    default: Option<String>,
 }
 
 impl QuestionAnswer {
-    fn into_question(self) -> Result<OpenQuestion, AnswerError> {
+    pub(crate) fn into_question(self) -> Result<OpenQuestion, AnswerError> {
         Ok(OpenQuestion {
             question: text("the question", self.question)?,
             reason: text("the reason", self.reason)?,
+            default: self
+                .default
+                .map(|default| text("the default", default))
+                .transpose()?,
         })
     }
 }
@@ -375,7 +373,7 @@ impl RequirementAnswer {
 
 /// A text of the answer as an IR text: surrounding whitespace is removed;
 /// empty, too long, or control characters are refused.
-fn text<const MAX: usize>(what: &str, value: String) -> Result<Text<MAX>, AnswerError> {
+pub(crate) fn text<const MAX: usize>(what: &str, value: String) -> Result<Text<MAX>, AnswerError> {
     Text::try_from(value.trim().to_owned()).or_else(|_| {
         refuse(format!(
             "{what} must be 1 to {MAX} characters without control characters"
@@ -383,16 +381,53 @@ fn text<const MAX: usize>(what: &str, value: String) -> Result<Text<MAX>, Answer
     })
 }
 
+/// A model interpretation by `provider` and `model`, with the digest of the
+/// prompt and of the answer's text.
+pub(crate) fn model_source(
+    prompt_digest: &Digest,
+    provider: &str,
+    model: &str,
+    answer: &str,
+) -> Result<Source, AnswerError> {
+    let provider = Text::<64>::try_from(provider.to_owned())
+        .or_else(|_| refuse("the provider identifier cannot be recorded"))?;
+    let model = Text::<128>::try_from(model.to_owned())
+        .or_else(|_| refuse("the model identifier cannot be recorded"))?;
+    Ok(Source::model_interpretation(
+        provider,
+        model,
+        ModelInvocation {
+            prompt_digest: prompt_digest.clone(),
+            response_digest: digest(answer.as_bytes()),
+        },
+    ))
+}
+
 /// Replaces every run of whitespace with one space, so that a quote matches
 /// across line breaks.
-fn collapse_whitespace(text: &str) -> String {
+pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn digest(bytes: &[u8]) -> Digest {
+pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let hash = sha2::Sha256::digest(bytes);
     let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     Digest::try_from(format!("sha256:{hex}")).expect("a SHA-256 digest is valid")
+}
+
+/// The schema of a question with a suggested default, shared with the
+/// clarification answer.
+pub(crate) fn question_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question", "reason", "default"],
+        "properties": {
+            "question": { "type": "string" },
+            "reason": { "type": "string" },
+            "default": { "type": ["string", "null"] }
+        }
+    })
 }
 
 /// The JSON schema of the answer. It follows the subset of JSON Schema that
@@ -434,15 +469,7 @@ pub fn schema() -> serde_json::Value {
                     }
                 }
             },
-            "open_questions": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["question", "reason"],
-                    "properties": { "question": string, "reason": string }
-                }
-            }
+            "open_questions": { "type": "array", "items": question_schema() }
         }
     })
 }

@@ -53,6 +53,7 @@ pub fn run() {
                 ),
             ));
             app.manage(ai_requests::RunningRequests::default());
+            app.manage(understand::ClarificationState::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -75,6 +76,7 @@ pub fn run() {
             ai_requests::run_ai_request,
             ai_requests::cancel_ai_request,
             understand::extract_requirements,
+            understand::answer_questions,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");

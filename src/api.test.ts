@@ -12,7 +12,9 @@ import {
   type AiResult,
   cancelAiRequest,
   errorMessage,
+  type Clarification,
   type Extraction,
+  answerQuestions,
   extractRequirements,
   isAiFailure,
   runAiRequest,
@@ -134,5 +136,39 @@ describe("AI requests", () => {
     expect(args.project).toBe("project-1");
     expect(args.description).toBe("An online shop");
     expect(received).toEqual([{ type: "started", provider: "openai", model: "model-a" }]);
+  });
+
+  it("sends replies to the open questions with an event channel", async () => {
+    const clarification = { added: 1, edited: 0, questions: [], complete: true } as unknown as Clarification;
+    const calls: { cmd: string; args: InvokeArgs | undefined }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      return clarification;
+    });
+
+    await expect(
+      answerQuestions(
+        "request-5",
+        "project-1",
+        [
+          { type: "answer", question: 1, text: "28 °C" },
+          { type: "default", question: 2 },
+          { type: "skip", question: 3 },
+        ],
+        true,
+        () => {},
+      ),
+    ).resolves.toEqual(clarification);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].cmd).toBe("answer_questions");
+    const args = calls[0].args as Record<string, unknown>;
+    expect(Object.keys(args).sort()).toEqual(["events", "finish", "id", "project", "replies"]);
+    expect(args.finish).toBe(true);
+    expect(args.replies).toEqual([
+      { type: "answer", question: 1, text: "28 °C" },
+      { type: "default", question: 2 },
+      { type: "skip", question: 3 },
+    ]);
   });
 });

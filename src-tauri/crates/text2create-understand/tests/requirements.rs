@@ -104,6 +104,18 @@ fn the_committed_examples_become_valid_proposed_requirements_with_provenance() {
                 assert_eq!(names, sorted, "{name}");
                 let min_questions = example.expect["min_open_questions"].as_u64().unwrap();
                 assert!(open_questions.len() as u64 >= min_questions, "{name}");
+                // Defaults are kept as the example gives them.
+                let defaults: Vec<Option<&str>> = open_questions
+                    .iter()
+                    .map(|q| q.default.as_ref().map(|d| d.as_str()))
+                    .collect();
+                let expected: Vec<Option<&str>> = example.answer["open_questions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|q| q["default"].as_str())
+                    .collect();
+                assert_eq!(defaults, expected, "{name}");
 
                 // The change set is applied by the Project IR's write path,
                 // which validates every record.
@@ -183,7 +195,7 @@ fn the_request_keeps_instructions_and_description_apart() {
     assert_eq!(output.name, "project_requirements");
     assert_eq!(output.schema, schema());
     assert!(output.require_schema);
-    assert_eq!(PROMPT_VERSION, "requirements-v1");
+    assert_eq!(PROMPT_VERSION, "requirements-v2");
 
     // The digest depends on the description and nothing else that varies.
     let again = Prompt::new("A fan controller\nwith a display.").unwrap();
@@ -257,7 +269,7 @@ fn answer_with(change: impl FnOnce(&mut Value)) -> String {
             "rationale": null,
             "acceptance": ["The fan runs above the threshold."]
         }],
-        "open_questions": [{ "question": "How hot is hot?", "reason": "It sets the threshold." }]
+        "open_questions": [{ "question": "How hot is hot?", "reason": "It sets the threshold.", "default": null }]
     });
     change(&mut answer);
     answer.to_string()
@@ -411,6 +423,10 @@ fn malformed_and_adversarial_answers_are_refused_as_a_whole() {
         (
             "open question 1: the question must be 1 to 500 characters without control characters",
             answer_with(|a| a["open_questions"][0]["question"] = json!("")),
+        ),
+        (
+            "open question 1: the default must be 1 to 500 characters without control characters",
+            answer_with(|a| a["open_questions"][0]["default"] = json!(" ")),
         ),
     ];
     for (expected, answer) in cases {

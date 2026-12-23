@@ -1,27 +1,39 @@
-//! Requirement extraction for the open project (#20, ADR-0024).
+//! Requirement extraction and clarification for the open project (#20, #21,
+//! ADR-0024, ADR-0025).
 //!
 //! `extract_requirements` sends the user's description of a project to the
 //! model chosen in the AI settings, validates the answer with
 //! `text2create-understand`, and adds the requirements it finds to the open
 //! project as `proposed` records, attributed to the model. The user confirms
 //! or rejects them later. A project outside the supported domains gets an
-//! explicit "not supported yet" and no changes.
+//! explicit "not supported yet" and no changes. The open questions of the
+//! answer start a clarification: `answer_questions` sends the user's replies,
+//! applies the resulting changes to the requirements, and returns further
+//! questions until the clarification is complete.
 //!
-//! The request runs like any AI request (ADR-0023): with its identifier it
-//! can be cancelled with `cancel_ai_request`, and its events are sent on the
-//! channel. The project is checked before the request is sent, and again
-//! before the requirements are added: if another project was opened in the
-//! meantime, nothing is changed.
+//! The requests run like any AI request (ADR-0023): with its identifier a
+//! request can be cancelled with `cancel_ai_request`, and its events are
+//! sent on the channel. The project is checked before a request is sent, and
+//! again before its changes are applied: if another project was opened in
+//! the meantime, nothing is changed. The clarification is kept in memory for
+//! the project it belongs to; it ends with a new extraction or when the
+//! application quits.
 
-use serde::Serialize;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use text2create_ai::Limits;
-use text2create_ai::service::ErrorKind;
+use text2create_ai::service::{AiRequest, AiResponse, ErrorKind};
+use text2create_understand::clarification::{Question, Reply, Session};
 use text2create_understand::requirements::{Domain, Interpretation, OUTPUT_TOKENS, Prompt};
 
 use crate::ai_requests::{AiEvent, AiFailure, RunningRequests, run_request};
 use crate::ai_settings::AiSettingsState;
 use crate::projects::{ProjectState, ProjectView};
+
+/// The clarification in progress, for the project with the identifier.
+pub type ClarificationState = Mutex<Option<(String, Session)>>;
 
 /// The result of an extraction.
 #[derive(Debug, Serialize)]
@@ -32,9 +44,11 @@ pub enum ExtractionView {
         domains: Vec<&'static str>,
         /// The number of requirements added.
         added: usize,
-        /// Missing or unclear information, most important first. Not stored
-        /// in the project.
-        open_questions: Vec<QuestionView>,
+        /// The first questions about missing or unclear information, most
+        /// important first. Not stored in the project.
+        questions: Vec<QuestionView>,
+        /// Whether there is nothing to clarify.
+        complete: bool,
         /// The project with the new requirements.
         project: Box<ProjectView>,
     },
@@ -45,10 +59,58 @@ pub enum ExtractionView {
     },
 }
 
+/// A question for the user.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct QuestionView {
+    pub id: u32,
     pub question: String,
     pub reason: String,
+    /// The answer the model suggests if the user does not know. Shown to
+    /// the user; used only when the user accepts it.
+    pub default: Option<String>,
+}
+
+impl From<Question> for QuestionView {
+    fn from(question: Question) -> Self {
+        Self {
+            id: question.id,
+            question: question.question.into(),
+            reason: question.reason.into(),
+            default: question.default.map(Into::into),
+        }
+    }
+}
+
+/// The user's reply to a question.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReplyInput {
+    Answer {
+        question: u32,
+        text: String,
+    },
+    /// Use the suggested default.
+    Default {
+        question: u32,
+    },
+    /// Do not answer; the question is not asked again.
+    Skip {
+        question: u32,
+    },
+}
+
+/// The result of a round of answers.
+#[derive(Debug, Serialize)]
+pub struct ClarificationView {
+    /// The number of requirements added.
+    pub added: usize,
+    /// The number of proposed requirements changed.
+    pub edited: usize,
+    /// Further questions, or none when the clarification is complete.
+    pub questions: Vec<QuestionView>,
+    pub complete: bool,
+    /// The project with the changed requirements.
+    pub project: Box<ProjectView>,
 }
 
 fn domains(domains: &[Domain]) -> Vec<&'static str> {
@@ -59,8 +121,38 @@ fn project_failure(message: String) -> AiFailure {
     AiFailure::new("project", message)
 }
 
+fn invalid_output(error: impl std::fmt::Display) -> AiFailure {
+    AiFailure::new(
+        ErrorKind::InvalidOutput.as_str(),
+        format!("The AI request failed: {error}."),
+    )
+}
+
+fn lock<'a, T>(state: &'a Mutex<T>, what: &str) -> Result<std::sync::MutexGuard<'a, T>, AiFailure> {
+    state
+        .lock()
+        .map_err(|_| AiFailure::new("unavailable", format!("The {what} are unavailable.")))
+}
+
+/// Sends `request` with the chosen model, its output limit lowered to the
+/// model's.
+async fn send(
+    settings: &AiSettingsState,
+    running: &RunningRequests,
+    id: &str,
+    mut request: AiRequest,
+    limits: Limits,
+    events: impl FnMut(AiEvent) -> bool,
+) -> Result<AiResponse, AiFailure> {
+    if let Some(model) = lock(settings, "settings")?.chosen_model() {
+        request.max_output_tokens = Some(OUTPUT_TOKENS.min(model.max_output_tokens));
+    }
+    run_request(settings, running, id, request, limits, events).await
+}
+
 /// Extracts requirements from `description` with the chosen model and adds
-/// them to the project `project`, which must be open.
+/// them to the project `project`, which must be open. The open questions
+/// start a new clarification for the project.
 // The managed states of the command are passed one by one, as Tauri gives
 // them, so that tests can call this without Tauri.
 #[allow(clippy::too_many_arguments)]
@@ -68,11 +160,12 @@ pub async fn extract(
     settings: &AiSettingsState,
     projects: &ProjectState,
     running: &RunningRequests,
+    clarifications: &ClarificationState,
     id: &str,
     project: &str,
     description: &str,
     limits: Limits,
-    send: impl FnMut(AiEvent) -> bool,
+    events: impl FnMut(AiEvent) -> bool,
 ) -> Result<ExtractionView, AiFailure> {
     let prompt = Prompt::new(description).map_err(|e| {
         AiFailure::new(
@@ -80,31 +173,13 @@ pub async fn extract(
             format!("The description cannot be used: {e}."),
         )
     })?;
-    let lock_projects = || {
-        projects
-            .lock()
-            .map_err(|_| project_failure("The projects are unavailable.".to_owned()))
-    };
-    lock_projects()?
+    lock(projects, "projects")?
         .check_changeable(project)
         .map_err(project_failure)?;
 
-    let mut request = prompt.request();
-    let chosen = settings
-        .lock()
-        .map_err(|_| AiFailure::new("unavailable", "The settings are unavailable.".to_owned()))?
-        .chosen_model();
-    if let Some(model) = chosen {
-        request.max_output_tokens = Some(OUTPUT_TOKENS.min(model.max_output_tokens));
-    }
-    let response = run_request(settings, running, id, request, limits, send).await?;
+    let response = send(settings, running, id, prompt.request(), limits, events).await?;
 
-    let interpretation = prompt.interpret(&response.text).map_err(|e| {
-        AiFailure::new(
-            ErrorKind::InvalidOutput.as_str(),
-            format!("The AI request failed: {e}."),
-        )
-    })?;
+    let interpretation = prompt.interpret(&response.text).map_err(invalid_output)?;
     match interpretation {
         Interpretation::Unsupported {
             domains: touched,
@@ -120,39 +195,138 @@ pub async fn extract(
         } => {
             let source = prompt
                 .source(response.provider, &response.model, &response.text)
-                .map_err(|e| {
-                    AiFailure::new(
-                        ErrorKind::InvalidOutput.as_str(),
-                        format!("The AI request failed: {e}."),
-                    )
-                })?;
-            let view = lock_projects()?
+                .map_err(invalid_output)?;
+            let view = lock(projects, "projects")?
                 .apply_interpretation(project, &source, &changes)
                 .map_err(|e| project_failure(format!("The requirements were not added: {e}")))?;
+            let session = Session::start(prompt.description(), open_questions);
+            let questions = session.questions().into_iter().map(Into::into).collect();
+            let complete = session.is_complete();
+            *lock(clarifications, "questions")? = Some((project.to_owned(), session));
             Ok(ExtractionView::Supported {
                 domains: domains(&needed),
                 added: changes.operations.len(),
-                open_questions: open_questions
-                    .into_iter()
-                    .map(|q| QuestionView {
-                        question: q.question.into(),
-                        reason: q.reason.into(),
-                    })
-                    .collect(),
+                questions,
+                complete,
                 project: Box::new(view),
             })
         }
     }
 }
 
+/// Sends the replies to the open questions of the project `project`, which
+/// must be open, applies the resulting changes to its requirements, and
+/// returns further questions. With `finish`, no further questions are asked.
+#[allow(clippy::too_many_arguments)]
+pub async fn answer(
+    settings: &AiSettingsState,
+    projects: &ProjectState,
+    running: &RunningRequests,
+    clarifications: &ClarificationState,
+    id: &str,
+    project: &str,
+    replies: Vec<ReplyInput>,
+    finish: bool,
+    limits: Limits,
+    events: impl FnMut(AiEvent) -> bool,
+) -> Result<ClarificationView, AiFailure> {
+    let invalid_request =
+        |message: String| AiFailure::new(ErrorKind::InvalidRequest.as_str(), message);
+    let replies = replies
+        .into_iter()
+        .map(|reply| match reply {
+            ReplyInput::Answer { question, text } => {
+                let text = text.replace("\r\n", "\n").trim().to_owned();
+                text2create_ir::scalar::Text::<2000>::try_from(text)
+                    .map(|text| (question, Reply::Answer(text)))
+                    .map_err(|_| {
+                        invalid_request(format!(
+                            "The answer to question {question} must be 1 to 2000 characters \
+                             without control characters other than line breaks."
+                        ))
+                    })
+            }
+            ReplyInput::Default { question } => Ok((question, Reply::UseDefault)),
+            ReplyInput::Skip { question } => Ok((question, Reply::Skip)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let document = {
+        let projects = lock(projects, "projects")?;
+        projects
+            .check_changeable(project)
+            .map_err(project_failure)?;
+        projects.current(project).map_err(project_failure)?.document
+    };
+    let no_questions = || {
+        AiFailure::new(
+            "clarification",
+            "No questions are open for this project.".to_owned(),
+        )
+    };
+    let round = match &*lock(clarifications, "questions")? {
+        Some((owner, session)) if owner == project => session
+            .round(replies, finish, &document)
+            .map_err(|e| invalid_request(format!("The replies cannot be used: {e}.")))?,
+        _ => return Err(no_questions()),
+    };
+
+    let response = send(settings, running, id, round.request(), limits, events).await?;
+
+    let result = round.interpret(&response.text).map_err(invalid_output)?;
+    let source = round
+        .source(response.provider, &response.model, &response.text)
+        .map_err(invalid_output)?;
+    // The questions are locked until the round is recorded, so that a round
+    // is applied once and in order.
+    let mut clarification = lock(clarifications, "questions")?;
+    let session = match &mut *clarification {
+        Some((owner, session)) if owner == project && session.accepts(&round) => session,
+        _ => {
+            return Err(AiFailure::new(
+                "clarification",
+                "The questions changed while the answers were processed. Nothing was changed."
+                    .to_owned(),
+            ));
+        }
+    };
+    let (added, edited) = result.changes.as_ref().map_or((0, 0), |changes| {
+        let added = changes
+            .operations
+            .iter()
+            .filter(|o| matches!(o, text2create_ir::change::Operation::AddRequirement { .. }))
+            .count();
+        (added, changes.operations.len() - added)
+    });
+    let view = {
+        let mut projects = lock(projects, "projects")?;
+        match &result.changes {
+            Some(changes) => projects.apply_interpretation(project, &source, changes),
+            None => projects.current(project),
+        }
+        .map_err(|e| project_failure(format!("The answers were not applied: {e}")))?
+    };
+    session
+        .advance(&round, result)
+        .expect("the round was checked under the same lock");
+    Ok(ClarificationView {
+        added,
+        edited,
+        questions: session.questions().into_iter().map(Into::into).collect(),
+        complete: session.is_complete(),
+        project: Box::new(view),
+    })
+}
+
 /// Extracts requirements from the user's description of the open project
 /// `project` and adds them as proposed requirements. Returns the outcome,
 /// or an [`AiFailure`].
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_requirements(
     settings: tauri::State<'_, AiSettingsState>,
     projects: tauri::State<'_, ProjectState>,
     running: tauri::State<'_, RunningRequests>,
+    clarifications: tauri::State<'_, ClarificationState>,
     id: String,
     project: String,
     description: String,
@@ -162,9 +336,41 @@ pub async fn extract_requirements(
         &settings,
         &projects,
         &running,
+        &clarifications,
         &id,
         &project,
         &description,
+        Limits::default(),
+        |event| events.send(event).is_ok(),
+    )
+    .await
+}
+
+/// Sends the user's replies to the open questions of the open project
+/// `project` and applies the resulting changes. Returns further questions,
+/// or an [`AiFailure`].
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_questions(
+    settings: tauri::State<'_, AiSettingsState>,
+    projects: tauri::State<'_, ProjectState>,
+    running: tauri::State<'_, RunningRequests>,
+    clarifications: tauri::State<'_, ClarificationState>,
+    id: String,
+    project: String,
+    replies: Vec<ReplyInput>,
+    finish: bool,
+    events: Channel<AiEvent>,
+) -> Result<ClarificationView, AiFailure> {
+    answer(
+        &settings,
+        &projects,
+        &running,
+        &clarifications,
+        &id,
+        &project,
+        replies,
+        finish,
         Limits::default(),
         |event| events.send(event).is_ok(),
     )
@@ -179,7 +385,7 @@ mod tests {
     use text2create_ai::fake::{FakeProvider, Step};
     use text2create_ai::service::{KeyRequirement, ProviderRegistration, Registry};
     use text2create_ai::{ModelDescriptor, OutputFormat, StreamEvent, StructuredOutput};
-    use text2create_ir::model::{Actor, RequirementStatus};
+    use text2create_ir::model::{Actor, RequirementOrigin, RequirementStatus};
     use text2create_understand::requirements::PROMPT_VERSION;
 
     use super::*;
@@ -201,6 +407,7 @@ mod tests {
         settings: AiSettingsState,
         projects: ProjectState,
         running: RunningRequests,
+        clarifications: ClarificationState,
         fake: Arc<FakeProvider>,
         project: String,
         _dirs: (TempDir, TempDir),
@@ -246,6 +453,7 @@ mod tests {
             settings: Mutex::new(service),
             projects: Mutex::new(projects),
             running: RunningRequests::default(),
+            clarifications: ClarificationState::default(),
             fake,
             project,
             _dirs: (settings_dir, projects_dir),
@@ -259,6 +467,7 @@ mod tests {
                 &self.settings,
                 &self.projects,
                 &self.running,
+                &self.clarifications,
                 "extraction",
                 &self.project,
                 description,
@@ -269,6 +478,34 @@ mod tests {
                 },
             ));
             (result, events)
+        }
+
+        fn reply(
+            &self,
+            replies: Vec<ReplyInput>,
+            finish: bool,
+        ) -> Result<ClarificationView, AiFailure> {
+            tauri::async_runtime::block_on(super::answer(
+                &self.settings,
+                &self.projects,
+                &self.running,
+                &self.clarifications,
+                "clarification",
+                &self.project,
+                replies,
+                finish,
+                LIMITS,
+                |_| true,
+            ))
+        }
+
+        /// Extracts the requirements of [`answer`], with one open question.
+        fn extracted(&self) -> ProjectView {
+            self.fake.push_text([answer().as_str()]);
+            match self.extract(DESCRIPTION).0.unwrap() {
+                ExtractionView::Supported { project, .. } => *project,
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -300,7 +537,7 @@ mod tests {
                 }
             ],
             "open_questions": [
-                { "question": "What temperature is too warm?", "reason": "It is the threshold." }
+                { "question": "What temperature is too warm?", "reason": "It is the threshold.", "default": "30 °C" }
             ]
         })
         .to_string()
@@ -326,7 +563,8 @@ mod tests {
         let ExtractionView::Supported {
             domains,
             added,
-            open_questions,
+            questions,
+            complete,
             project,
         } = result.unwrap()
         else {
@@ -335,12 +573,15 @@ mod tests {
         assert_eq!(domains, ["electronics", "embedded"]);
         assert_eq!(added, 2);
         assert_eq!(
-            open_questions,
+            questions,
             [QuestionView {
+                id: 1,
                 question: "What temperature is too warm?".to_owned(),
-                reason: "It is the threshold.".to_owned()
+                reason: "It is the threshold.".to_owned(),
+                default: Some("30 °C".to_owned()),
             }]
         );
+        assert!(!complete);
         assert_eq!(project.id, setup.project);
         let document = &project.document;
         assert_eq!(document.requirements.len(), 2);
@@ -368,7 +609,7 @@ mod tests {
         assert_eq!(sent.messages[0].content, DESCRIPTION);
         assert_eq!(sent.max_output_tokens, 8_000);
         assert!(matches!(&sent.output, OutputFormat::Json(json) if json.require_schema));
-        assert_eq!(PROMPT_VERSION, "requirements-v1");
+        assert_eq!(PROMPT_VERSION, "requirements-v2");
 
         // The change is saved: it is there after the project is opened again.
         assert_eq!(requirement_count(&setup), 2);
@@ -500,12 +741,238 @@ mod tests {
         }
     }
 
+    fn round_answer(
+        changes: serde_json::Value,
+        questions: serde_json::Value,
+        complete: bool,
+    ) -> String {
+        serde_json::json!({ "changes": changes, "questions": questions, "complete": complete })
+            .to_string()
+    }
+
+    #[test]
+    fn answers_change_the_requirements_with_the_question_and_answer_as_their_origin() {
+        let setup = setup("clarify", model(StructuredOutput::JsonSchema, 8_000));
+        let fan = setup.extracted().document.requirements[0].id;
+        let first = round_answer(
+            serde_json::json!([
+                {
+                    "question_id": "q1", "requirement": fan.to_string(),
+                    "kind": "functional", "priority": "must",
+                    "title": "Fan on above 28 °C",
+                    "statement": "The fan turns on when the greenhouse is warmer than 28 °C.",
+                    "acceptance": ["The fan runs at 29 °C."]
+                },
+                {
+                    "question_id": "q1", "requirement": null,
+                    "kind": "performance", "priority": "should",
+                    "title": "Hysteresis",
+                    "statement": "The fan turns off only below 27 °C.",
+                    "acceptance": []
+                }
+            ]),
+            serde_json::json!([
+                { "question": "Should the fan be quiet?", "reason": "It changes the fan.", "default": "No" },
+                { "question": "what temperature is TOO warm", "reason": "Again.", "default": null }
+            ]),
+            false,
+        );
+        setup.fake.push_text([first.as_str()]);
+        let view = setup
+            .reply(
+                vec![ReplyInput::Answer {
+                    question: 1,
+                    text: " 28 °C\r\n".to_owned(),
+                }],
+                false,
+            )
+            .unwrap();
+        assert_eq!((view.added, view.edited), (1, 1));
+        assert!(!view.complete);
+        assert_eq!(
+            view.questions,
+            [QuestionView {
+                id: 2,
+                question: "Should the fan be quiet?".to_owned(),
+                reason: "It changes the fan.".to_owned(),
+                default: Some("No".to_owned()),
+            }]
+        );
+        let document = &view.project.document;
+        assert_eq!(document.requirements.len(), 3);
+        let edited = document.requirements.iter().find(|r| r.id == fan).unwrap();
+        let origin = RequirementOrigin::Clarification {
+            question: "What temperature is too warm?"
+                .to_owned()
+                .try_into()
+                .unwrap(),
+            answer: "28 °C".to_owned().try_into().unwrap(),
+        };
+        assert_eq!(edited.origin, origin);
+        assert_eq!(edited.status, RequirementStatus::Proposed {});
+        let record = document.provenance.last().unwrap();
+        assert_eq!(record.inputs.len(), 1);
+        assert_eq!(record.inputs[0].rev, Some(1));
+        assert!(matches!(record.actor, Actor::Model { .. }));
+        // The request sent the answer as data, with the question.
+        let sent = &setup.fake.requests()[1];
+        assert!(sent.messages[0].content.contains("\"answer\":\"28 °C\""));
+
+        // Finishing with the default asks nothing more.
+        setup
+            .fake
+            .push_text([round_answer(serde_json::json!([]), serde_json::json!([]), true).as_str()]);
+        let view = setup
+            .reply(vec![ReplyInput::Default { question: 2 }], true)
+            .unwrap();
+        assert_eq!((view.added, view.edited), (0, 0));
+        assert!(view.complete && view.questions.is_empty());
+        assert!(
+            setup.fake.requests()[2].messages[0]
+                .content
+                .contains("\"may_ask\":false")
+        );
+        let failure = setup.reply(vec![], false).unwrap_err();
+        assert_eq!(failure.kind, "invalid_request");
+        assert_eq!(
+            failure.message,
+            "The replies cannot be used: no questions are open."
+        );
+        assert_eq!(setup.fake.requests().len(), 3);
+        assert_eq!(requirement_count(&setup), 3);
+    }
+
+    #[test]
+    fn replies_are_checked_before_sending() {
+        let setup = setup("replies", model(StructuredOutput::JsonSchema, 8_000));
+        let failure = setup.reply(vec![], false).unwrap_err();
+        assert_eq!(failure.kind, "clarification");
+        assert_eq!(failure.message, "No questions are open for this project.");
+
+        setup.extracted();
+        let cases = [
+            (
+                vec![],
+                "The replies cannot be used: question 1 has no reply.",
+            ),
+            (
+                vec![ReplyInput::Skip { question: 7 }],
+                "The replies cannot be used: question 7 is not open.",
+            ),
+            (
+                vec![ReplyInput::Answer {
+                    question: 1,
+                    text: " \n ".to_owned(),
+                }],
+                "The answer to question 1 must be 1 to 2000 characters without control characters \
+                 other than line breaks.",
+            ),
+        ];
+        for (replies, message) in cases {
+            let failure = setup.reply(replies, false).unwrap_err();
+            assert_eq!(failure.kind, "invalid_request");
+            assert_eq!(failure.message, message);
+        }
+        assert_eq!(setup.fake.requests().len(), 1);
+
+        // Questions belong to the project they were asked for.
+        let other = setup
+            .projects
+            .lock()
+            .unwrap()
+            .create("Other", None)
+            .unwrap();
+        assert_ne!(other.id, setup.project);
+        let failure = setup
+            .reply(vec![ReplyInput::Skip { question: 1 }], false)
+            .unwrap_err();
+        assert_eq!(failure.kind, "project");
+        assert_eq!(
+            failure.message,
+            "Another project is open now. Nothing was changed."
+        );
+        let failure = tauri::async_runtime::block_on(super::answer(
+            &setup.settings,
+            &setup.projects,
+            &setup.running,
+            &setup.clarifications,
+            "clarification",
+            &other.id,
+            vec![ReplyInput::Skip { question: 1 }],
+            false,
+            LIMITS,
+            |_| true,
+        ))
+        .unwrap_err();
+        assert_eq!(failure.kind, "clarification");
+        assert_eq!(failure.message, "No questions are open for this project.");
+        assert_eq!(setup.fake.requests().len(), 1);
+    }
+
+    #[test]
+    fn an_unusable_answer_changes_nothing_and_the_questions_stay_open() {
+        let setup = setup("unusable", model(StructuredOutput::JsonSchema, 8_000));
+        setup.extracted();
+        let forged = round_answer(
+            serde_json::json!([{
+                "question_id": "q2", "requirement": null,
+                "kind": "functional", "priority": "must",
+                "title": "Extra", "statement": "Something nobody answered.", "acceptance": []
+            }]),
+            serde_json::json!([]),
+            true,
+        );
+        setup.fake.push_text([forged.as_str()]);
+        let reply = || vec![ReplyInput::Skip { question: 1 }];
+        let failure = setup.reply(reply(), false).unwrap_err();
+        assert_eq!(failure.kind, "invalid_output");
+        assert_eq!(
+            failure.message,
+            "The AI request failed: the model's requirements cannot be used: change 1: it does \
+             not name a question answered in this round."
+        );
+        assert_eq!(requirement_count(&setup), 2);
+
+        // The same replies can be sent again.
+        setup
+            .fake
+            .push_text([round_answer(serde_json::json!([]), serde_json::json!([]), true).as_str()]);
+        let view = setup.reply(reply(), false).unwrap();
+        assert!(view.complete);
+    }
+
+    #[test]
+    fn a_new_extraction_starts_a_new_clarification() {
+        let setup = setup("restart", model(StructuredOutput::JsonSchema, 8_000));
+        setup.extracted();
+        setup
+            .fake
+            .push_text([round_answer(serde_json::json!([]), serde_json::json!([]), true).as_str()]);
+        assert!(
+            setup
+                .reply(vec![ReplyInput::Skip { question: 1 }], false)
+                .unwrap()
+                .complete
+        );
+        setup.extracted();
+        setup
+            .fake
+            .push_text([round_answer(serde_json::json!([]), serde_json::json!([]), true).as_str()]);
+        assert!(
+            setup
+                .reply(vec![ReplyInput::Skip { question: 1 }], false)
+                .unwrap()
+                .complete
+        );
+    }
+
     /// The manual evaluation against the real OpenAI API, never run in CI.
     /// It reads the key that the application saved in the login keychain,
     /// sends each committed example description to the model (which costs
     /// tokens), and checks each answer against the example's expectations and
-    /// the Project IR. See DEVELOPMENT.md, "Evaluating requirement
-    /// extraction".
+    /// the Project IR. For an example with open questions, it then runs one
+    /// clarification round that accepts the suggested defaults. See
+    /// DEVELOPMENT.md, "Evaluating Requirement Extraction and Clarification".
     #[test]
     #[ignore = "needs an OpenAI API key saved by the application and network access"]
     fn requirement_extraction_live_evaluation() {
@@ -609,10 +1076,10 @@ mod tests {
                             let source = prompt
                                 .source("openai", &response.model, &response.text)
                                 .map_err(|e| e.to_string())?;
-                            let registry = DomainRegistry::new();
+                            let ir_registry = DomainRegistry::new();
                             let (mut clock, mut ids) = (SystemClock, UuidV7Generator);
                             let mut env = WriteEnv {
-                                registry: &registry,
+                                registry: &ir_registry,
                                 clock: &mut clock,
                                 ids: &mut ids,
                             };
@@ -623,10 +1090,59 @@ mod tests {
                             project
                                 .apply(&source, &changes, &mut env)
                                 .map_err(|e| e.to_string())?;
+                            let questions = open_questions.len();
+
+                            // One clarification round that accepts every
+                            // default and skips the other questions.
+                            let mut session =
+                                Session::start(prompt.description(), open_questions);
+                            let mut clarified = String::new();
+                            if !session.is_complete() {
+                                let replies = session
+                                    .questions()
+                                    .iter()
+                                    .map(|q| {
+                                        let reply = if q.default.is_some() {
+                                            Reply::UseDefault
+                                        } else {
+                                            Reply::Skip
+                                        };
+                                        (q.id, reply)
+                                    })
+                                    .collect();
+                                let round = session
+                                    .round(replies, true, project.document())
+                                    .map_err(|e| e.to_string())?;
+                                let mut request = round.request();
+                                request.max_output_tokens = Some(OUTPUT_TOKENS.min(max_tokens));
+                                let response = registry
+                                    .prepare("openai", &model, request)
+                                    .and_then(|p| p.connect(Some(key.expose())))
+                                    .map_err(|e| e.to_string())?;
+                                let response = tauri::async_runtime::block_on(response.run(
+                                    Limits::default(),
+                                    &Cancellation::new(),
+                                    |_| {},
+                                ))
+                                .map_err(|e| format!("clarification: {e}"))?;
+                                let result = round
+                                    .interpret(&response.text)
+                                    .map_err(|e| format!("clarification: {e}"))?;
+                                let changed = result.changes.as_ref().map_or(0, |c| c.operations.len());
+                                if let Some(changes) = &result.changes {
+                                    let source = round
+                                        .source("openai", &response.model, &response.text)
+                                        .map_err(|e| e.to_string())?;
+                                    project
+                                        .apply(&source, changes, &mut env)
+                                        .map_err(|e| format!("clarification: {e}"))?;
+                                }
+                                session.advance(&round, result).map_err(|e| e.to_string())?;
+                                clarified = format!(", clarification with defaults: {changed} changes");
+                            }
                             Ok(format!(
-                                "{} requirements, {} open questions, domains {found:?} ({usage})",
+                                "{} requirements, {questions} open questions, domains {found:?}{clarified} ({usage})",
                                 changes.operations.len(),
-                                open_questions.len()
                             ))
                         }
                     }

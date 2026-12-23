@@ -347,6 +347,7 @@ export type AiFailureKind =
   | "key_store"
   | "busy"
   | "project"
+  | "clarification"
   | "authentication"
   | "rate_limited"
   | "timed_out"
@@ -395,14 +396,21 @@ export function cancelAiRequest(id: string): Promise<boolean> {
   return invoke<boolean>("cancel_ai_request", { id });
 }
 
-// Requirement extraction (#20, ADR-0024). The core sends the description to
-// the chosen model and adds the requirements it finds to the open project as
-// proposed requirements, which the user confirms or rejects later.
+// Requirement extraction and clarification (#20, #21, ADR-0024, ADR-0025).
+// The core sends the description to the chosen model and adds the
+// requirements it finds to the open project as proposed requirements, which
+// the user confirms or rejects later. Its questions about missing or unclear
+// information are answered with `answerQuestions`, which updates the
+// requirements and may ask further questions.
 
-export interface OpenQuestion {
+export interface Question {
+  /** Unique within the clarification. */
+  id: number;
   question: string;
   /** Why the answer matters. */
   reason: string;
+  /** The model's suggestion; show it, and use it only if the user accepts it. */
+  default: string | null;
 }
 
 export type Extraction =
@@ -411,8 +419,10 @@ export type Extraction =
       domains: string[];
       /** The number of requirements added. */
       added: number;
-      /** Missing or unclear information; not stored in the project. */
-      open_questions: OpenQuestion[];
+      /** The first questions to ask; not stored in the project. */
+      questions: Question[];
+      /** Whether there is nothing to clarify. */
+      complete: boolean;
       project: ProjectView;
     }
   | {
@@ -424,9 +434,10 @@ export type Extraction =
 
 /**
  * Extracts requirements from a description of the open project `project`
- * with the chosen model. Rejects with an `AiFailure`; its kind is `project`
- * when the project is not open or cannot be changed. `id` identifies the
- * request for `cancelAiRequest`.
+ * with the chosen model, and starts a new clarification with its questions.
+ * Rejects with an `AiFailure`; its kind is `project` when the project is not
+ * open or cannot be changed. `id` identifies the request for
+ * `cancelAiRequest`.
  */
 export function extractRequirements(
   id: string,
@@ -436,6 +447,42 @@ export function extractRequirements(
 ): Promise<Extraction> {
   const events = new Channel<AiEvent>(onEvent);
   return invoke<Extraction>("extract_requirements", { id, project, description, events });
+}
+
+/** The reply to one question. Every open question needs exactly one. */
+export type QuestionReply =
+  | { type: "answer"; question: number; text: string }
+  /** Use the question's suggested default. */
+  | { type: "default"; question: number }
+  /** Do not answer; the question is not asked again. */
+  | { type: "skip"; question: number };
+
+export interface Clarification {
+  /** The number of requirements added. */
+  added: number;
+  /** The number of proposed requirements changed. */
+  edited: number;
+  /** Further questions; empty when the clarification is complete. */
+  questions: Question[];
+  complete: boolean;
+  project: ProjectView;
+}
+
+/**
+ * Sends the replies to the open questions of the open project `project` and
+ * applies the resulting changes to its requirements. With `finish`, no
+ * further questions are asked. Rejects with an `AiFailure`; its kind is
+ * `clarification` when no questions are open for the project.
+ */
+export function answerQuestions(
+  id: string,
+  project: string,
+  replies: QuestionReply[],
+  finish: boolean,
+  onEvent: (event: AiEvent) => void,
+): Promise<Clarification> {
+  const events = new Channel<AiEvent>(onEvent);
+  return invoke<Clarification>("answer_questions", { id, project, replies, finish, events });
 }
 
 /**

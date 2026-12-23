@@ -47,6 +47,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0022](#adr-0022-openai-adapter-and-http-client) | OpenAI adapter and HTTP client | Accepted (provisional) |
 | [ADR-0023](#adr-0023-ai-application-service-and-ai-request-commands) | AI application service and AI request commands | Accepted (provisional) |
 | [ADR-0024](#adr-0024-requirement-extraction-and-the-understand-crate) | Requirement extraction and the Understand crate | Accepted (provisional) |
+| [ADR-0025](#adr-0025-clarification-questions) | Clarification questions | Accepted (provisional) |
 
 ---
 
@@ -558,6 +559,39 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - The main window may call `extract_requirements`. Each extraction is one paid request; nothing is retried.
 - Requirements extracted twice from the same description are added twice; detecting duplicates is left to the clarification flow.
 - Robotics is accepted although no robotics issue exists yet; its requirements are stored like any other.
+- [ADR-0025](#adr-0025-clarification-questions) adds a suggested default to each open question (prompt `requirements-v2`) and starts a clarification with the open questions.
+
+## ADR-0025: Clarification questions
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-23
+
+**Context:** Requirement extraction (ADR-0024) returns open questions about missing or unclear information but does not store them. [#21](https://github.com/ensarsnr/Text2Create/issues/21) asks for a small number of prioritized questions, answers that update the requirements traceably, a stopping rule (proceed when the information is complete or when the user accepts defaults), defaults that are shown and never applied silently, and a loop that ends and never asks the same question twice. The Project IR v1 has a requirement origin for clarifications (a question and its answer), an operation that edits a requirement (the model may edit only `proposed` ones), and inputs of a change set, but no record for questions or conversations.
+
+**Decision:**
+
+- **A clarification session** in `text2create-understand` (`clarification` module) holds the questions of one description: the questions shown, the user's replies, the questions found but not shown yet, and the number of rounds. It starts with the open questions of an extraction. The prompt and schema are versioned like extraction's (`clarification-v1`).
+- **Rounds.** At most three questions are shown at a time. The user replies to every shown question: with an answer, by accepting the suggested default, or by skipping it. A round sends one request: the instructions as the system message, and as the only user message a JSON object with the description, the current `proposed` and `confirmed` requirements with their identifiers, the replies of this round, the questions and answers of earlier rounds, the questions not shown yet, and whether further questions may be asked. Rejected and superseded requirements are not sent.
+- **Validation and traceability.** The answer is validated as in ADR-0024, strictly and as a whole. Each change names a question answered in this round, and Rust sets the requirement's origin to that question and the user's answer (or the accepted default), so the model cannot invent the user's words. A change adds a `proposed` requirement or edits a `proposed` requirement that was sent, at most once per requirement; confirmed requirements are never changed by the model, and an answer that contradicts one becomes a new proposed requirement for the user to decide. The edited requirements are the inputs of the change set, pinned to their revision, and the provenance record holds the model and the digests of the prompt and answer. An answer that changes nothing applies no change.
+- **Defaults.** Extraction and clarification questions have a suggested default or none (extraction prompt `requirements-v2`). A default is shown to the user and becomes an answer only when the user accepts it; the request marks it as an accepted default.
+- **Stopping rule.** The session is complete when the model says nothing important is missing, when it has no question that was not asked before, when the user finishes (accepting defaults where the user chooses, and the model is told to ask nothing more), or after five rounds, the last of which asks nothing more. A question is never shown twice: questions are compared after normalization (case, punctuation, whitespace) with every question of the session, and repeats are dropped. At most three questions per round and five rounds bound the length of the loop. Semantic repeats in other words cannot be detected exactly; the instructions forbid them.
+- **Session state in memory.** The application keeps one session, for the project it belongs to, in memory; a new extraction replaces it, and it ends when the application quits. The questions are not stored in the Project IR: their effect is stored in the requirements and their origin, and v1 has no record for them.
+- **Command.** `answer_questions` takes a request identifier, the identifier of the open project, the replies, whether to finish, and an event channel, and runs like any AI request (ADR-0023). Replies are checked before the request is sent. The changes are applied and the round is recorded together, under the session lock, only if the same project is still open and the session has not moved on; a failed or refused round leaves the project and the questions unchanged, so the same replies can be sent again. `extract_requirements` returns the first questions with identifiers and defaults.
+
+**Alternatives considered:**
+
+- Storing questions and answers in the Project IR, which needs a new record type (a format change) for information whose effect is already recorded in the requirements' origin.
+- Keeping the conversation in the frontend and sending it with each request, which would let the frontend state, not the core, decide what was asked and answered.
+- Letting the model write the origin of a change, which would let it attribute words to the user.
+- Refusing an answer that repeats a question, which would lose valid changes for a repeat that can be dropped safely.
+
+**Validation required:** the manual evaluation runs a clarification round with a current OpenAI model; the composer (#22) shows questions, defaults, and the outcome, and its manual end-to-end test completes describe, clarify, and requirements.
+
+**Consequences:**
+
+- The main window may call `answer_questions`. Each round is one paid request; nothing is retried.
+- A clarification does not survive a restart of the application; the requirements it produced do.
+- No new packages.
 
 ---
 

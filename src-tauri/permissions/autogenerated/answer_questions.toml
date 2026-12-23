@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-answer-questions"
+description = "Enables the answer_questions command without any pre-configured scope."
+commands.allow = ["answer_questions"]
+
+[[permission]]
+identifier = "deny-answer-questions"
+description = "Denies the answer_questions command without any pre-configured scope."
+commands.deny = ["answer_questions"]
