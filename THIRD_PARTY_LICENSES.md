@@ -70,17 +70,17 @@ Snapshot date: 2026-11-28. Platform: macOS, Apple Silicon (`aarch64-apple-darwin
 | `jsdom` | 31.0.1 | MIT | npm dev | Browser environment for frontend tests |
 | `@testing-library/react` | 16.3.3 | MIT | npm dev | Rendering React components in frontend tests |
 | `@testing-library/dom` | 10.4.2 | MIT | npm dev | DOM queries for frontend tests (peer dependency of `@testing-library/react`) |
-| `tauri` | 2.12.5 | Apache-2.0 OR MIT | Rust runtime | Desktop application framework |
-| `tauri-build` | 2.7.4 | Apache-2.0 OR MIT | Rust build-time | Tauri build script support |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 | Rust runtime | Project IR serialization (`text2create-ir`) |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | Rust runtime | Project IR JSON parsing and output (`text2create-ir`) |
+| `tauri` | 2.12.7 | Apache-2.0 OR MIT | Rust runtime | Desktop application framework |
+| `tauri-build` | 2.7.6 | Apache-2.0 OR MIT | Rust build-time | Tauri build script support |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | Rust runtime | Project IR serialization (`text2create-ir`) |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | Rust runtime | Project IR JSON parsing and output (`text2create-ir`) |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | Rust runtime | Error types (`text2create-ir`) |
 | `time` | 0.3.55 | MIT OR Apache-2.0 | Rust runtime | Timestamp validation (`text2create-ir`) |
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT | Rust runtime | Identifiers (`text2create-ir`) |
 | `rusqlite` | 0.41.1 | MIT | Rust runtime | SQLite access for project persistence (`text2create-store`) |
 | `serde_path_to_error` | 0.1.20 | MIT OR Apache-2.0 | Rust runtime | Locations of invalid data in error messages (`text2create-ir`) |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Rust runtime | Opening artifact files relative to directory handles without following symbolic links (`text2create-store`) |
-| `sha2` | 0.11.2 | MIT OR Apache-2.0 | Rust runtime | SHA-256 digests of artifact files (`text2create-store`) |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 | Rust runtime | SHA-256 digests of artifact files (`text2create-store`) |
 | `tokio` | 1.54.1 | MIT | Rust runtime | Time limits and cancellation of AI requests (`text2create-ai`) |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 | Rust runtime | The `Stream` trait of AI response events (`text2create-ai`) |
 | `security-framework` | 3.7.0 | MIT OR Apache-2.0 | Rust runtime | Provider API keys in the macOS Keychain (application crate, macOS only) |
