@@ -4,6 +4,7 @@ mod ai_requests;
 mod ai_settings;
 mod projects;
 mod secrets;
+mod understand;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -73,6 +74,7 @@ pub fn run() {
             ai_settings::test_provider_connection,
             ai_requests::run_ai_request,
             ai_requests::cancel_ai_request,
+            understand::extract_requirements,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");

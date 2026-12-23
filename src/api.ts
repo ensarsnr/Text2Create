@@ -346,6 +346,7 @@ export type AiFailureKind =
   | "not_configured"
   | "key_store"
   | "busy"
+  | "project"
   | "authentication"
   | "rate_limited"
   | "timed_out"
@@ -392,6 +393,49 @@ export function runAiRequest(
 /** Cancels a running AI request. Resolves with whether it was running. */
 export function cancelAiRequest(id: string): Promise<boolean> {
   return invoke<boolean>("cancel_ai_request", { id });
+}
+
+// Requirement extraction (#20, ADR-0024). The core sends the description to
+// the chosen model and adds the requirements it finds to the open project as
+// proposed requirements, which the user confirms or rejects later.
+
+export interface OpenQuestion {
+  question: string;
+  /** Why the answer matters. */
+  reason: string;
+}
+
+export type Extraction =
+  | {
+      outcome: "supported";
+      domains: string[];
+      /** The number of requirements added. */
+      added: number;
+      /** Missing or unclear information; not stored in the project. */
+      open_questions: OpenQuestion[];
+      project: ProjectView;
+    }
+  | {
+      /** The project is not supported yet; nothing was added. */
+      outcome: "unsupported";
+      domains: string[];
+      reason: string;
+    };
+
+/**
+ * Extracts requirements from a description of the open project `project`
+ * with the chosen model. Rejects with an `AiFailure`; its kind is `project`
+ * when the project is not open or cannot be changed. `id` identifies the
+ * request for `cancelAiRequest`.
+ */
+export function extractRequirements(
+  id: string,
+  project: string,
+  description: string,
+  onEvent: (event: AiEvent) => void,
+): Promise<Extraction> {
+  const events = new Channel<AiEvent>(onEvent);
+  return invoke<Extraction>("extract_requirements", { id, project, description, events });
 }
 
 /**

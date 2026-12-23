@@ -46,6 +46,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0021](#adr-0021-api-keys-in-the-macos-keychain) | API keys in the macOS Keychain | Accepted (provisional) |
 | [ADR-0022](#adr-0022-openai-adapter-and-http-client) | OpenAI adapter and HTTP client | Accepted (provisional) |
 | [ADR-0023](#adr-0023-ai-application-service-and-ai-request-commands) | AI application service and AI request commands | Accepted (provisional) |
+| [ADR-0024](#adr-0024-requirement-extraction-and-the-understand-crate) | Requirement extraction and the Understand crate | Accepted (provisional) |
 
 ---
 
@@ -521,6 +522,42 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - No new dependencies: the channel is part of Tauri, and the application's tests use the fake provider of `text2create-ai`.
 - The main window may call `run_ai_request` and `cancel_ai_request`. The frontend can send any request text with the user's key; each request costs what the provider charges, so features must make clear when they send one. The size and concurrency limits bound a single request, not the total cost.
 - The application has no logging; the commands write no request, response, or key anywhere.
+
+## ADR-0024: Requirement extraction and the Understand crate
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-23
+
+**Context:** The first AI feature turns a user's description of a project into requirements in the Project IR ([#20](https://github.com/ensarsnr/Text2Create/issues/20)), the "Understand" step of the workflow. The issue requires validated records with provenance, an explicit "not supported yet" for projects outside the supported domains, detection of ambiguities, separation of instructions from the user's text, prompts versioned in the repository, tests with fixed model outputs including malformed and adversarial ones, and a manual evaluation against real providers. Model output is untrusted input (ADR-0020), and the Project IR accepts model changes only through the write path with a model interpretation source (ADR-0014, #43). The Project IR has no schemas for the MVP domains yet (#30, #44), and v1 has no record type for open questions.
+
+**Decision:**
+
+- **A `text2create-understand` crate** holds the AI features of the Understand step: prompts, output schemas, validation, and the conversion into change sets. It depends on `text2create-ai` and `text2create-ir`, has no Tauri dependency (checked in CI), and sends nothing itself: features build requests for the AI service (ADR-0023) and read its responses. `text2create-ai` stays free of the Project IR, and the Project IR stays free of AI. Clarification questions (#21) are expected to follow here.
+- **Versioned prompt and schema.** The instructions are a Markdown file in the crate (`prompts/requirements-v1.md`), compiled into the application, with a version (`requirements-v1`) that changes with the prompt or the schema. The schema follows the subset that providers accept for constrained output (all properties required, nullable optional values, no other properties), and the request requires schema-constrained output, so models with valid JSON only are refused until an evaluation shows that they work.
+- **Instructions and data apart.** The instructions are the system message; the description is the only user message, sent unchanged after its line breaks and surrounding whitespace are normalized. Descriptions have at most 4,000 characters and no control characters other than line breaks. The instructions tell the model to treat the description as data.
+- **The answer is validated strictly and as a whole.** It is parsed with the Project IR's strict JSON parser, unknown fields are refused (so the model cannot set a status, identifier, or provenance), every text must fit its IR type, and the counts are limited (25 requirements, 10 acceptance criteria each, 10 open questions). A requirement from the user must quote the description exactly, ignoring only differences in whitespace; an inferred requirement must give a rationale. A supported project needs at least one domain and one requirement; an unsupported one has a reason and nothing else. An answer that breaks any rule is refused as a whole, without repair; error messages name the rule and never repeat the answer.
+- **Requirements are added as `proposed`** through the write path, in one change set, with a model interpretation source: the provider, the model, and SHA-256 digests of the prompt (version, instructions, description, and schema) and of the answer. The user confirms or rejects them later; nothing else is changed. They are added without a separate review step, because proposed requirements are suggestions that the user decides on, and the change can be rolled back (ADR-0018).
+- **Domains.** The supported domains are the MVP domains: electronics, embedded systems, and robotics. A project outside them is reported as not supported yet, with the model's reason, and the project is not changed. The domains of a supported project are reported but not declared in the project until their schemas exist (#30, #44).
+- **Open questions are returned, not stored.** The Project IR v1 has no record for them; the clarification flow (#21) decides how they are asked and how answers become requirements.
+- **One command.** `extract_requirements` takes a request identifier, the identifier of the open project, the description, and an event channel, and runs like any AI request (ADR-0023): cancellable, streamed, with the chosen model. The project is checked before the request is sent and again before the change is applied, so a project that was closed or replaced in the meantime is not changed.
+- **Tests and evaluation.** Committed examples (`fixtures/requirements/`) have a description, expectations, and a hand-written answer; the automated tests apply each answer to a new project and check malformed and adversarial answers. A manual evaluation, an ignored test, sends the examples to the real OpenAI API and checks the answers against the expectations and the Project IR; it is not part of CI.
+
+**Alternatives considered:**
+
+- The feature in the application crate, which would put pure validation logic behind Tauri in tests, or in `text2create-ai`, which would tie the provider interface to the Project IR.
+- Repairing answers (dropping invalid requirements, turning a wrong quote into an inferred requirement), which would add records that the model did not give as such.
+- Fuzzy quote matching, which cannot tell a paraphrase from a fabricated quote.
+- A review step before anything is written, which duplicates the confirmation of proposed requirements.
+- Storing open questions in the Project IR, which needs a new record type (a format change) before the clarification flow defines what it needs.
+
+**Validation required:** the manual evaluation passes for the committed examples with a current OpenAI model, and the composer (#22) shows the outcome. If models often paraphrase quotes, the matching rule is revisited.
+
+**Consequences:**
+
+- No new packages: `sha2` is already used by `text2create-store`.
+- The main window may call `extract_requirements`. Each extraction is one paid request; nothing is retried.
+- Requirements extracted twice from the same description are added twice; detecting duplicates is left to the clarification flow.
+- Robotics is accepted although no robotics issue exists yet; its requirements are stored like any other.
 
 ---
 

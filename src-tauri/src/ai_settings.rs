@@ -290,6 +290,12 @@ impl AiSettingsService {
         connected.map_err(PrepareError::Ai)
     }
 
+    /// The chosen model, if it is still available.
+    pub fn chosen_model(&self) -> Option<ModelDescriptor> {
+        let choice = self.view_choice()?;
+        self.model(&choice.provider, &choice.model).cloned()
+    }
+
     /// The saved choice, if its model is still available.
     fn view_choice(&self) -> Option<ModelChoice> {
         self.read_choice()

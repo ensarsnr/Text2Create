@@ -4,7 +4,7 @@ This guide explains how to set up, build, run, and check Text2Create locally.
 
 ## Current State
 
-The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). No AI, planning, or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
+The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). The core extracts requirements from a project description with the chosen AI model (#20), without a screen yet. No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
 
 ## Repository Layout
 
@@ -20,7 +20,8 @@ The repository contains a minimal desktop application skeleton: a Tauri 2 shell,
 │   │   ├── text2create-ai/     Provider-neutral AI interface and service (no Tauri dependency)
 │   │   ├── text2create-ir/     Project IR v1 library (no Tauri dependency)
 │   │   ├── text2create-providers/  AI provider adapters over HTTP (no Tauri dependency)
-│   │   └── text2create-store/  SQLite project persistence (no Tauri dependency)
+│   │   ├── text2create-store/  SQLite project persistence (no Tauri dependency)
+│   │   └── text2create-understand/  AI features that turn user input into Project IR records (no Tauri dependency)
 │   ├── permissions/      Generated command permissions (do not edit)
 │   ├── icons/            Application icons (Tauri template placeholders)
 │   ├── src/              Rust source code
@@ -115,6 +116,19 @@ The automated tests of the OpenAI adapter ([ADR-0022](DECISIONS.md#adr-0022-open
 
 5. Remove the key in **AI settings** and test again: the test is not offered without a stored key.
 6. Repeat steps 1 to 3 with the bundled application (`npm run tauri -- build --bundles app`).
+
+## Evaluating Requirement Extraction
+
+The automated tests of requirement extraction ([ADR-0024](DECISIONS.md#adr-0024-requirement-extraction-and-the-understand-crate)) use hand-written answers. After changes to the prompt (`src-tauri/crates/text2create-understand/prompts/`), the schema, or the validation, or when a new model is added, evaluate the real model by hand. This sends one request per committed example in `src-tauri/crates/text2create-understand/fixtures/requirements/`, which OpenAI bills.
+
+1. Save an OpenAI API key in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)).
+2. Run the ignored evaluation. Set `T2C_OPENAI_MODEL` to evaluate another model than `gpt-6-luna`.
+
+   ```sh
+   cd src-tauri && cargo test --lib requirement_extraction_live_evaluation -- --ignored --nocapture
+   ```
+
+3. Each example prints `pass` with the number of requirements, open questions, domains, and tokens, or `FAIL` with the reason: an expectation that is not met (supported or not, a domain, the least number of requirements or questions), an answer that the validation refuses, or a request that failed. Record the model, the prompt version, and the result in the pull request.
 
 ## Building
 
