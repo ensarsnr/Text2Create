@@ -4,7 +4,7 @@ This guide explains how to set up, build, run, and check Text2Create locally.
 
 ## Current State
 
-The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). The core extracts requirements from a project description with the chosen AI model and refines them with clarification questions (#20, #21), without a screen yet. No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
+The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). In the workspace, a composer extracts requirements from a project description with the chosen AI model and refines them with clarification questions (#20, #21, #22). No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
 
 ## Repository Layout
 
@@ -129,6 +129,17 @@ The automated tests of requirement extraction and clarification ([ADR-0024](DECI
    ```
 
 3. For an example with open questions, the evaluation runs one clarification round that accepts every suggested default and skips the other questions, and applies its changes. Each example prints `pass` with the number of requirements, open questions, domains, clarification changes, and tokens, or `FAIL` with the reason: an expectation that is not met (supported or not, a domain, the least number of requirements or questions), an answer that the validation refuses, or a request that failed. Record the model, the prompt version, and the result in the pull request.
+
+## Testing the Project Composer
+
+The component tests of the composer (#22) replace the Rust core with a mock. After changes to the composer, extraction, or clarification, test it end to end with a real provider. Each step sends one request, which OpenAI bills.
+
+1. Save an OpenAI API key and choose a model in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)).
+2. Create a project, describe an ESP32 or Arduino project in a sentence or two under **Describe your project**, and select **Find requirements**. The composer shows the progress, then how many proposed requirements were added, and the questions; the requirements list shows the new requirements, with technical details hidden.
+3. Answer one question, use the suggestion for another, skip a third, and select **Send answers**. The requirements change, and the origin in their technical details names the question and the answer. Answer any further questions, or select **Use the suggestions and finish**.
+4. Start another description and select **Cancel** while it is waiting: the composer says that nothing was changed, and the requirements are unchanged.
+5. Describe a project outside electronics, embedded systems, and robotics (for example an online shop): the composer says that it is not supported yet, and nothing is added.
+6. Close and reopen the project: the requirements are kept; the conversation is not.
 
 ## Building
 

@@ -347,6 +347,36 @@ describe("opening and closing a project", () => {
 });
 
 describe("project workspace", () => {
+  it("offers the composer, which updates the requirements of the workspace", async () => {
+    const updated = projectView();
+    updated.document.requirements = [
+      { ...updated.document.requirements[0], id: `req_${uuid(51)}`, title: "Turn on the fan" },
+    ];
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      extract_requirements: () => ({
+        outcome: "supported",
+        domains: ["electronics"],
+        added: 1,
+        questions: [],
+        complete: true,
+        project: updated,
+      }),
+    });
+    render(<App />);
+    await openFanController();
+    // The project has requirements, so the description is not prefilled.
+    const field = screen.getByLabelText("What do you want to build?");
+    expect(field).toHaveProperty("value", "");
+    fireEvent.change(field, { target: { value: "Also turn on a fan." } });
+    fireEvent.click(screen.getByRole("button", { name: "Find requirements" }));
+
+    expect(await screen.findByRole("listitem", { name: "Turn on the fan" })).toBeTruthy();
+    expect(screen.queryByRole("listitem", { name: "Measure temperature" })).toBeNull();
+    expect(calls.at(-1)?.args).toMatchObject({ project: PROJECT_ID, description: "Also turn on a fan." });
+  });
+
   it("hides technical details until they are opened", async () => {
     mockCommands({ list_projects: () => projects, open_project: () => projectView() });
     render(<App />);
@@ -681,11 +711,14 @@ describe("history and rollbacks", () => {
     expect(banner.textContent).toContain("docs/changed.md: was changed by the rollback");
     expect(banner.textContent).toContain("docs/missing.md: has its recorded content");
     expect(screen.queryByRole("button", { name: "Show history" })).toBeNull();
+    // The project cannot be changed, so the composer is not offered.
+    expect(screen.queryByRole("heading", { name: "Describe your project" })).toBeNull();
 
     fireEvent.click(
       within(banner).getByRole("button", { name: "Return the files to their recorded content" }),
     );
     await screen.findByRole("button", { name: "Show history" });
+    expect(screen.getByRole("heading", { name: "Describe your project" })).toBeTruthy();
     expect(calls.at(-1)?.cmd).toBe("recover_project_rollback");
     expect(screen.queryByRole("alert", { name: "A rollback was interrupted" })).toBeNull();
   });
