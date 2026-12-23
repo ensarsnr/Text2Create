@@ -419,6 +419,11 @@ impl ProjectService {
         Ok(())
     }
 
+    /// The project `id`, which must be open.
+    pub fn current(&self, id: &str) -> Result<ProjectView, String> {
+        view(self.open_project(id)?)
+    }
+
     /// Applies a model's interpretation of the user's input to the project
     /// `id`, which must still be open, and saves it. The change set comes from
     /// validated model output; the source records the model.

@@ -58,8 +58,8 @@
       }
     ],
     "open_questions": [
-      { "question": "How much current does the fan draw?", "reason": "It decides which switching part is needed." },
-      { "question": "How do you want to set the threshold: with buttons, a knob, or over Wi-Fi?", "reason": "It changes the parts and the firmware." }
+      { "question": "How much current does the fan draw?", "reason": "It decides which switching part is needed.", "default": null },
+      { "question": "How do you want to set the threshold: with buttons, a knob, or over Wi-Fi?", "reason": "It changes the parts and the firmware.", "default": "A fixed threshold set in the firmware" }
     ]
   }
 }

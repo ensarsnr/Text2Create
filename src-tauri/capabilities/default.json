@@ -22,6 +22,7 @@
     "allow-test-provider-connection",
     "allow-run-ai-request",
     "allow-cancel-ai-request",
-    "allow-extract-requirements"
+    "allow-extract-requirements",
+    "allow-answer-questions"
   ]
 }

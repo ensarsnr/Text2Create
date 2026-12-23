@@ -18,9 +18,9 @@
       }
     ],
     "open_questions": [
-      { "question": "Kaç bitkiyi sulamak istiyorsunuz?", "reason": "Pompa ve boru sayısını belirler." },
-      { "question": "Su bir depodan mı yoksa musluktan mı gelecek?", "reason": "Pompa mı yoksa valf mi gerektiğini belirler." },
-      { "question": "Sistem pille mi yoksa prizden mi çalışmalı?", "reason": "Güç kaynağını ve enerji tasarrufu gereksinimini belirler." }
+      { "question": "Kaç bitkiyi sulamak istiyorsunuz?", "reason": "Pompa ve boru sayısını belirler.", "default": "Bir bitki" },
+      { "question": "Su bir depodan mı yoksa musluktan mı gelecek?", "reason": "Pompa mı yoksa valf mi gerektiğini belirler.", "default": "Küçük bir su deposu ve pompa" },
+      { "question": "Sistem pille mi yoksa prizden mi çalışmalı?", "reason": "Güç kaynağını ve enerji tasarrufu gereksinimini belirler.", "default": null }
     ]
   }
 }
