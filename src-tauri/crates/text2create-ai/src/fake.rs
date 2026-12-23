@@ -134,6 +134,22 @@ impl Provider for FakeProvider {
     }
 }
 
+/// Lets a test keep the provider while the code under test owns it, as the
+/// adapters that [`crate::service::Registry`] creates.
+impl Provider for Arc<FakeProvider> {
+    fn name(&self) -> &str {
+        FakeProvider::name(self)
+    }
+
+    fn models(&self) -> &[ModelDescriptor] {
+        FakeProvider::models(self)
+    }
+
+    fn start(&self, request: &ChatRequest) -> EventStream {
+        FakeProvider::start(self, request)
+    }
+}
+
 struct FakeStream {
     steps: VecDeque<Step>,
     wait: Option<Pin<Box<Sleep>>>,

@@ -1,5 +1,6 @@
 //! Text2Create application core.
 
+mod ai_requests;
 mod ai_settings;
 mod projects;
 mod secrets;
@@ -50,6 +51,7 @@ pub fn run() {
                     ai_settings::providers(),
                 ),
             ));
+            app.manage(ai_requests::RunningRequests::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -69,6 +71,8 @@ pub fn run() {
             ai_settings::remove_provider_key,
             ai_settings::select_model,
             ai_settings::test_provider_connection,
+            ai_requests::run_ai_request,
+            ai_requests::cancel_ai_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");
