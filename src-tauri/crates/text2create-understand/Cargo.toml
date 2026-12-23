@@ -7,7 +7,7 @@ license = "Apache-2.0"
 repository = "https://github.com/ensarsnr/Text2Create"
 publish = false
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 
 # This crate must not depend on Tauri (ADR-0024). CI verifies this.
 [dependencies]

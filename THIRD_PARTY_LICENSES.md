@@ -58,20 +58,20 @@ Snapshot date: 2026-11-28. Platform: macOS, Apple Silicon (`aarch64-apple-darwin
 | --- | --- | --- | --- | --- |
 | `react` | 19.3.1 | MIT | npm runtime | User interface |
 | `react-dom` | 19.3.1 | MIT | npm runtime | User interface rendering |
-| `@tauri-apps/api` | 2.12.4 | Apache-2.0 OR MIT | npm runtime | Frontend-to-Rust communication |
-| `@tauri-apps/cli` | 2.12.4 | Apache-2.0 OR MIT | npm dev | Tauri build and development tooling |
-| `vite` | 8.3.8 | MIT | npm dev | Frontend dev server and bundler |
-| `@vitejs/plugin-react` | 6.3.0 | MIT | npm dev | React support for Vite |
+| `@tauri-apps/api` | 2.13.0 | Apache-2.0 OR MIT | npm runtime | Frontend-to-Rust communication |
+| `@tauri-apps/cli` | 2.13.0 | Apache-2.0 OR MIT | npm dev | Tauri build and development tooling |
+| `vite` | 8.4.1 | MIT | npm dev | Frontend dev server and bundler |
+| `@vitejs/plugin-react` | 6.3.1 | MIT | npm dev | React support for Vite |
 | `typescript` | 6.0.3 | Apache-2.0 | npm dev | Type checking |
-| `@types/react` | 19.3.0 | MIT | npm dev | React type definitions |
+| `@types/react` | 19.3.3 | MIT | npm dev | React type definitions |
 | `@types/react-dom` | 19.3.0 | MIT | npm dev | React DOM type definitions |
 | `markdownlint-cli2` | 0.24.2 | MIT | npm dev | Local Markdown linting (same version as the CI action) |
-| `vitest` | 5.1.1 | MIT | npm dev | Frontend test runner |
+| `vitest` | 5.1.2 | MIT | npm dev | Frontend test runner |
 | `jsdom` | 31.0.1 | MIT | npm dev | Browser environment for frontend tests |
 | `@testing-library/react` | 16.3.3 | MIT | npm dev | Rendering React components in frontend tests |
 | `@testing-library/dom` | 10.4.2 | MIT | npm dev | DOM queries for frontend tests (peer dependency of `@testing-library/react`) |
-| `tauri` | 2.12.7 | Apache-2.0 OR MIT | Rust runtime | Desktop application framework |
-| `tauri-build` | 2.7.6 | Apache-2.0 OR MIT | Rust build-time | Tauri build script support |
+| `tauri` | 2.13.0 | Apache-2.0 OR MIT | Rust runtime | Desktop application framework |
+| `tauri-build` | 2.8.0 | Apache-2.0 OR MIT | Rust build-time | Tauri build script support |
 | `serde` | 1.0.230 | MIT OR Apache-2.0 | Rust runtime | Project IR serialization (`text2create-ir`) |
 | `serde_json` | 1.0.157 | MIT OR Apache-2.0 | Rust runtime | Project IR JSON parsing and output (`text2create-ir`) |
 | `thiserror` | 2.0.21 | MIT OR Apache-2.0 | Rust runtime | Error types (`text2create-ir`) |
@@ -111,7 +111,7 @@ Counts include direct dependencies and exclude the Text2Create crate itself.
 | npm runtime | 5 | MIT (3), Apache-2.0 (1), Apache-2.0 OR MIT (1) |
 | npm dev | 173 | MIT (152), Apache-2.0 (5), ISC (4), BSD-2-Clause (3), BSD-3-Clause (3), Apache-2.0 OR MIT (2), MPL-2.0 (2), PSF-2.0 (1), BlueOak-1.0.0 (1) |
 | Rust runtime | 185 | MIT OR Apache-2.0 / Apache-2.0 OR MIT and equivalent spellings (107), MIT (32), Unicode-3.0 (15), multi-license options including Zlib, Unlicense, 0BSD, CC0-1.0, or the LLVM exception (16), BSD-3-Clause (3), Apache-2.0 OR ISC OR MIT (2), ISC (2), ISC combined with other permissive licenses (`aws-lc-rs`, `aws-lc-sys`) (2), BSD-3-Clause/MIT (1), BSD-3-Clause AND MIT (1), Apache-2.0 AND MIT (1), Apache-2.0 (2), MPL-2.0 (1) |
-| Rust build-time | 82 | MIT OR Apache-2.0 / Apache-2.0 OR MIT and equivalent spellings (52), MIT (19), MPL-2.0 (4), Unicode-3.0 (3), other permissive (4) |
+| Rust build-time | 79 | MIT OR Apache-2.0 / Apache-2.0 OR MIT and equivalent spellings (49), MIT (19), MPL-2.0 (4), Unicode-3.0 (3), other permissive (4) |
 | Rust dev | 0 | — |
 
 ### Licenses Requiring Review
