@@ -882,7 +882,9 @@ fn listed_providers_get_their_models_when_they_are_listed() {
         "server",
         "Server",
         KeyRequirement::None,
-        move || {
+        move |key| {
+            // A provider that needs no key is not given one.
+            assert!(key.is_none());
             *counted.lock().unwrap() += 1;
             Ok(Box::pin(async {
                 Ok(vec![
@@ -919,7 +921,7 @@ fn listed_providers_get_their_models_when_they_are_listed() {
     let listing = registry
         .provider("server")
         .unwrap()
-        .list_models()
+        .list_models(Some(KEY))
         .unwrap()
         .unwrap();
     assert_eq!(*listings.lock().unwrap(), 1);
@@ -958,7 +960,7 @@ fn listed_models_are_checked_before_they_are_stored() {
             "server",
             "Server",
             KeyRequirement::None,
-            || Ok(Box::pin(async { Ok(Vec::new()) })),
+            |_| Ok(Box::pin(async { Ok(Vec::new()) })),
             |_, _| Err(ProviderError::Authentication),
         ))
         .unwrap();
@@ -998,5 +1000,38 @@ fn listed_models_are_checked_before_they_are_stored() {
     assert!(registry.set_models("missing", Vec::new()).is_none());
     assert_eq!(registry.provider("cloud").unwrap().models().len(), 2);
     assert!(!registry.provider("cloud").unwrap().lists_models());
-    assert!(registry.provider("cloud").unwrap().list_models().is_none());
+    assert!(
+        registry
+            .provider("cloud")
+            .unwrap()
+            .list_models(Some(KEY))
+            .is_none()
+    );
+}
+
+#[test]
+fn listed_providers_with_keys_list_their_models_with_the_key() {
+    let keys: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let seen = Arc::clone(&keys);
+    let registration = ProviderRegistration::listed(
+        "keyed",
+        "Keyed",
+        KeyRequirement::ApiKey,
+        move |key| {
+            seen.lock().unwrap().push(key.unwrap().to_vec());
+            Ok(Box::pin(async {
+                Ok(vec![model("listed", StructuredOutput::JsonSchema, 2_000)])
+            }))
+        },
+        |_, _| Err(ProviderError::Authentication),
+    );
+    let Err(error) = registration.list_models(None).unwrap() else {
+        panic!("a listing without the key was prepared");
+    };
+    assert!(matches!(error, AiError::MissingKey { provider: "Keyed" }));
+    assert!(keys.lock().unwrap().is_empty());
+
+    let listing = registration.list_models(Some(KEY)).unwrap().unwrap();
+    assert_eq!(*keys.lock().unwrap(), [KEY.to_vec()]);
+    assert_eq!(block_on(listing).unwrap()[0].id, "listed");
 }

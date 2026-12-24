@@ -16,6 +16,9 @@
 //! ([`refresh_provider_models`]) and kept in memory. The description of the
 //! chosen model is saved with the choice, so that it can be used after a
 //! restart without listing the models again.
+//!
+//! Gemini (#83, ADR-0027) lists its models in the same way, with the key
+//! from the Keychain, because its model names change often.
 
 use std::fs;
 use std::io;
@@ -28,6 +31,7 @@ use text2create_ai::service::{
     ProviderRegistration, Registry,
 };
 use text2create_ai::{ModelDescriptor, ProviderError, StructuredOutput};
+use text2create_providers::gemini::{self, Gemini};
 use text2create_providers::ollama::{self, Ollama};
 use text2create_providers::openai::{self, OpenAi};
 
@@ -43,12 +47,23 @@ const SETTINGS_VERSION: u32 = 1;
 /// their adapter crates (ADR-0020, ADR-0022). Their identifiers are used in
 /// commands and as the Keychain accounts.
 pub fn providers() -> Registry {
-    providers_at(openai::ENDPOINT, ollama::ENDPOINT)
+    providers_at(Endpoints {
+        openai: openai::ENDPOINT,
+        gemini: gemini::ENDPOINT,
+        ollama: ollama::ENDPOINT,
+    })
 }
 
-/// The providers, with OpenAI and Ollama at these endpoints; tests use local
-/// servers.
-fn providers_at(openai_endpoint: &str, ollama_endpoint: &str) -> Registry {
+/// The endpoints of the providers; tests use local servers.
+struct Endpoints<'a> {
+    openai: &'a str,
+    gemini: &'a str,
+    ollama: &'a str,
+}
+
+fn providers_at(endpoints: Endpoints<'_>) -> Registry {
+    let openai_endpoint = endpoints.openai;
+    let ollama_endpoint = endpoints.ollama;
     let connect_at = openai_endpoint.to_owned();
     let check_at = openai_endpoint.to_owned();
     let openai = ProviderRegistration::new(
@@ -69,6 +84,32 @@ fn providers_at(openai_endpoint: &str, ollama_endpoint: &str) -> Registry {
         ))
     });
     let (list_at, connect_at, check_at) = (
+        endpoints.gemini.to_owned(),
+        endpoints.gemini.to_owned(),
+        endpoints.gemini.to_owned(),
+    );
+    let gemini = ProviderRegistration::listed(
+        "gemini",
+        "Gemini",
+        KeyRequirement::ApiKey,
+        move |key| {
+            let adapter = Gemini::with_endpoint(&list_at, key.unwrap_or_default(), Vec::new())?;
+            Ok(Box::pin(async move { adapter.list_models().await }))
+        },
+        move |key, model| {
+            let adapter =
+                Gemini::with_endpoint(&connect_at, key.unwrap_or_default(), vec![model.clone()])?;
+            Ok(Box::new(adapter))
+        },
+    )
+    .with_connection_check(move |key, model| {
+        let adapter = Gemini::with_endpoint(&check_at, key.unwrap_or_default(), Vec::new())?;
+        let model = model.to_owned();
+        Ok(Box::pin(
+            async move { adapter.check_connection(&model).await },
+        ))
+    });
+    let (list_at, connect_at, check_at) = (
         ollama_endpoint.to_owned(),
         ollama_endpoint.to_owned(),
         ollama_endpoint.to_owned(),
@@ -77,7 +118,7 @@ fn providers_at(openai_endpoint: &str, ollama_endpoint: &str) -> Registry {
         "ollama",
         "Ollama",
         KeyRequirement::None,
-        move || {
+        move |_| {
             let adapter = Ollama::with_endpoint(&list_at, Vec::new())?;
             Ok(Box::pin(async move { adapter.list_models().await }))
         },
@@ -94,7 +135,7 @@ fn providers_at(openai_endpoint: &str, ollama_endpoint: &str) -> Registry {
         ))
     });
     let mut registry = Registry::new();
-    for provider in [openai, ollama] {
+    for provider in [openai, gemini, ollama] {
         registry
             .register(provider)
             .expect("provider identifiers are unique");
@@ -373,17 +414,7 @@ impl AiSettingsService {
                     "No models are available for this provider.".to_owned()
                 }
             })?;
-        let key = match provider.key() {
-            KeyRequirement::ApiKey => Some(
-                self.store
-                    .load(provider.id())
-                    .map_err(|failure| {
-                        format!("The API key could not be read from the Keychain ({failure}).")
-                    })?
-                    .ok_or_else(|| format!("No API key is stored for {}.", provider.name()))?,
-            ),
-            KeyRequirement::None => None,
-        };
+        let key = self.load_key(provider)?;
         let check = provider
             .check_connection(&model, key.as_ref().map(ApiKey::expose))
             .expect("the provider has a connection check");
@@ -398,12 +429,42 @@ impl AiSettingsService {
     /// Prepares a list of the models that a provider offers now. Nothing is
     /// sent until it is awaited; the result is stored with
     /// [`AiSettingsService::update_models`].
+    ///
+    /// A provider that needs a key, such as Gemini, lists the models with
+    /// the key from the Keychain, which is read as for the connection test.
     pub fn model_listing(&self, provider: &str) -> Result<ModelListing, String> {
         let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
-        provider
-            .list_models()
-            .ok_or_else(|| format!("The models of {} cannot be listed.", provider.name()))?
-            .map_err(|e| models_not_listed(&e))
+        if !provider.lists_models() {
+            return Err(format!(
+                "The models of {} cannot be listed.",
+                provider.name()
+            ));
+        }
+        let key = self.load_key(provider)?;
+        let listing = provider
+            .list_models(key.as_ref().map(ApiKey::expose))
+            .expect("the provider lists its models");
+        drop(key);
+        listing.map_err(|e| match e {
+            AiError::Provider(e) => models_not_listed(&e),
+            other => format!("The models could not be listed: {other}."),
+        })
+    }
+
+    /// The key of a provider from the Keychain, which is asked every time,
+    /// or `None` for a provider that needs no key.
+    fn load_key(&self, provider: &ProviderRegistration) -> Result<Option<ApiKey>, String> {
+        match provider.key() {
+            KeyRequirement::ApiKey => Ok(Some(
+                self.store
+                    .load(provider.id())
+                    .map_err(|failure| {
+                        format!("The API key could not be read from the Keychain ({failure}).")
+                    })?
+                    .ok_or_else(|| format!("No API key is stored for {}.", provider.name()))?,
+            )),
+            KeyRequirement::None => Ok(None),
+        }
     }
 
     /// Replaces the models of a provider that lists its models with the
@@ -804,10 +865,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_application_lists_openai_and_ollama() {
+    fn the_application_lists_openai_gemini_and_ollama() {
         let registry = providers();
         let providers = registry.providers();
-        assert_eq!(providers.len(), 2);
+        assert_eq!(providers.len(), 3);
         assert_eq!(
             (providers[0].id(), providers[0].name()),
             ("openai", "OpenAI")
@@ -820,12 +881,21 @@ pub(crate) mod tests {
 
         assert_eq!(
             (providers[1].id(), providers[1].name()),
-            ("ollama", "Ollama")
+            ("gemini", "Gemini")
         );
-        assert_eq!(providers[1].key(), KeyRequirement::None);
+        assert_eq!(providers[1].key(), KeyRequirement::ApiKey);
         assert!(providers[1].models().is_empty());
         assert!(providers[1].lists_models());
         assert!(providers[1].can_check_connection());
+
+        assert_eq!(
+            (providers[2].id(), providers[2].name()),
+            ("ollama", "Ollama")
+        );
+        assert_eq!(providers[2].key(), KeyRequirement::None);
+        assert!(providers[2].models().is_empty());
+        assert!(providers[2].lists_models());
+        assert!(providers[2].can_check_connection());
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -839,7 +909,12 @@ pub(crate) mod tests {
     /// The application's providers, with OpenAI at a local test server, and
     /// another provider without a connection check.
     fn openai_at(server: &TestServer) -> Registry {
-        let mut providers = providers_at(server.url(), &closed_port());
+        let (gemini, ollama) = (closed_port(), closed_port());
+        let mut providers = providers_at(Endpoints {
+            openai: server.url(),
+            gemini: &gemini,
+            ollama: &ollama,
+        });
         providers
             .register(ProviderRegistration::new(
                 "other",
@@ -1185,7 +1260,12 @@ mod ollama_tests {
     /// The application's providers with Ollama at `endpoint`.
     fn service_at(dir: &TempDir, endpoint: &str) -> (AiSettingsService, MemoryStore) {
         let store = MemoryStore::default();
-        let providers = providers_at(&closed_port(), endpoint);
+        let (openai, gemini) = (closed_port(), closed_port());
+        let providers = providers_at(Endpoints {
+            openai: &openai,
+            gemini: &gemini,
+            ollama: endpoint,
+        });
         let service = AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers);
         (service, store)
     }
@@ -1442,5 +1522,281 @@ mod ollama_tests {
             service.view().unwrap().selected.unwrap().model,
             "gpt-6-luna"
         );
+    }
+}
+
+#[cfg(test)]
+mod gemini_tests {
+    use super::tests::TempDir;
+    use super::*;
+    use crate::secrets::memory::MemoryStore;
+    use serde_json::json;
+    use text2create_ai::{Cancellation, Limits, Message, OutputFormat};
+    use text2create_providers::test_server::{Reply, TestServer};
+
+    const KEY: &str = "AIza-test-KNOWN-KEY-4f9c2a7e1b";
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn closed_port() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+    }
+
+    /// The application's providers with Gemini at `endpoint`.
+    fn service_at(dir: &TempDir, endpoint: &str) -> (AiSettingsService, MemoryStore) {
+        let store = MemoryStore::default();
+        (service_with(dir, endpoint, &store), store)
+    }
+
+    fn service_with(dir: &TempDir, endpoint: &str, store: &MemoryStore) -> AiSettingsService {
+        let (openai, ollama) = (closed_port(), closed_port());
+        let providers = providers_at(Endpoints {
+            openai: &openai,
+            gemini: endpoint,
+            ollama: &ollama,
+        });
+        AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers)
+    }
+
+    fn key() -> ApiKey {
+        ApiKey::parse(KEY.to_owned()).unwrap()
+    }
+
+    fn model_list(names: &[&str]) -> Reply {
+        let models: Vec<_> = names
+            .iter()
+            .map(|n| {
+                json!({
+                    "name": format!("models/{n}"),
+                    "inputTokenLimit": 1_048_576,
+                    "outputTokenLimit": 65_536,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"],
+                })
+            })
+            .collect();
+        Reply::json(200, &json!({ "models": models }).to_string())
+    }
+
+    fn refresh(service: &mut AiSettingsService) -> Result<AiSettingsView, String> {
+        let listing = service.model_listing("gemini")?;
+        let models = block_on(listing).map_err(|e| models_not_listed(&e))?;
+        service.update_models("gemini", models)
+    }
+
+    fn gemini(view: &AiSettingsView) -> &ProviderView {
+        view.providers.iter().find(|p| p.id == "gemini").unwrap()
+    }
+
+    #[test]
+    fn gemini_models_are_listed_with_the_stored_key_and_used() {
+        let dir = TempDir::new("gemini-models");
+        let server = TestServer::start(vec![
+            model_list(&[
+                "gemini-test-flash",
+                "gemini-test-embedding",
+                "gemini-test-pro",
+            ]),
+            Reply::json(
+                200,
+                &json!({ "name": "models/gemini-test-pro" }).to_string(),
+            ),
+            Reply::events(&[
+                r#"{"candidates":[{"content":{"parts":[{"text":"ready"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1}}"#,
+            ]),
+        ]);
+        let (mut service, store) = service_at(&dir, server.url());
+
+        let view = service.view().unwrap();
+        let provider = gemini(&view);
+        assert!(provider.needs_key && !provider.key_stored && provider.lists_models);
+        assert!(provider.models.is_empty());
+
+        // Without a key, nothing is sent.
+        assert_eq!(
+            refresh(&mut service).unwrap_err(),
+            "No API key is stored for Gemini."
+        );
+        assert!(server.requests().is_empty());
+
+        service.save_key("gemini", key()).unwrap();
+        let view = refresh(&mut service).unwrap();
+        let ids: Vec<&str> = gemini(&view).models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-test-flash", "gemini-test-pro"]);
+        assert_eq!(gemini(&view).models[0].max_output_tokens, 65_536);
+
+        service.select_model("gemini", "gemini-test-pro").unwrap();
+        let (check, model) = service.connection_test("gemini").unwrap();
+        assert_eq!(model, "gemini-test-pro");
+        block_on(check_connection(check, model)).unwrap();
+
+        // After a restart, the chosen model is used without listing again.
+        let restarted = service_with(&dir, server.url(), &store);
+        let connected = restarted
+            .prepare_request(AiRequest {
+                system: None,
+                messages: vec![Message::user("Reply with the word ready.")],
+                output: OutputFormat::Text,
+                max_output_tokens: Some(100),
+            })
+            .unwrap();
+        let response =
+            block_on(connected.run(Limits::default(), &Cancellation::new(), |_| {})).unwrap();
+        assert_eq!(
+            (response.provider, response.text.as_str()),
+            ("gemini", "ready")
+        );
+
+        let requests = server.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1/models?pageSize=1000",
+                "/v1/models/gemini-test-pro",
+                "/v1/models/gemini-test-pro:streamGenerateContent?alt=sse",
+            ]
+        );
+        for request in &requests {
+            assert_eq!(request.header("x-goog-api-key"), Some(KEY));
+            assert!(!request.path.contains(KEY));
+        }
+    }
+
+    #[test]
+    fn a_rejected_gemini_key_is_reported_without_the_key() {
+        let dir = TempDir::new("gemini-rejected");
+        let body = json!({
+            "error": {
+                "code": 400,
+                "message": format!("API key not valid: {KEY}"),
+                "status": "INVALID_ARGUMENT",
+                "details": [{ "reason": "API_KEY_INVALID" }],
+            }
+        });
+        let server = TestServer::start(vec![Reply::json(400, &body.to_string())]);
+        let (mut service, _) = service_at(&dir, server.url());
+        service.save_key("gemini", key()).unwrap();
+        let error = refresh(&mut service).unwrap_err();
+        assert!(
+            error.starts_with("The models could not be listed: "),
+            "{error}"
+        );
+        assert!(
+            !error.contains(KEY) && !error.contains("not valid"),
+            "{error}"
+        );
+        assert!(gemini(&service.view().unwrap()).models.is_empty());
+    }
+
+    /// A manual test against the real Gemini API, never run in CI. It reads
+    /// the key that the application saved in the login keychain, lists the
+    /// models, and sends a connection test and three small requests, which
+    /// cost a few tokens. See DEVELOPMENT.md, "Testing the Gemini adapter".
+    #[test]
+    #[ignore = "needs a Gemini API key saved by the application and network access"]
+    fn gemini_live_requests() {
+        use text2create_ai::{ChatRequest, JsonOutput};
+        use text2create_providers::gemini::Gemini;
+
+        let store = crate::secrets::system_store("io.github.ensarsnr.text2create");
+        let key = store
+            .load("gemini")
+            .expect("the Keychain can be read")
+            .expect("a Gemini key is saved in the AI settings of the application");
+        block_on(async {
+            let lister = Gemini::new(key.expose(), Vec::new()).unwrap();
+            let models = lister.list_models().await.unwrap();
+            let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+            println!("models: {ids:?}");
+            let model = match std::env::var("T2C_GEMINI_MODEL") {
+                Ok(id) => models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .expect("T2C_GEMINI_MODEL is one of the listed models")
+                    .clone(),
+                Err(_) => models
+                    .iter()
+                    .find(|m| m.id.contains("flash"))
+                    .or(models.first())
+                    .expect("the key can use a Gemini model")
+                    .clone(),
+            };
+            lister.check_connection(&model.id).await.unwrap();
+            println!("connection test: {} is available ({model:?})", model.id);
+
+            let adapter = Gemini::new(key.expose(), vec![model.clone()]).unwrap();
+            let request = |text: &str, output| ChatRequest {
+                model: model.id.clone(),
+                system: Some("Answer as briefly as possible.".to_owned()),
+                messages: vec![Message::user(text)],
+                output,
+                max_output_tokens: 2_000,
+            };
+            let mut pieces = 0;
+            let response = text2create_ai::run(
+                &adapter,
+                &request("Reply with the word ready.", OutputFormat::Text),
+                Limits::default(),
+                &Cancellation::new(),
+                |_| pieces += 1,
+            )
+            .await
+            .unwrap();
+            println!(
+                "text: {:?} in {pieces} pieces, {:?}, {:?}",
+                response.text, response.finish, response.usage
+            );
+            assert!(!response.text.is_empty());
+
+            #[derive(serde::Deserialize, Debug)]
+            #[serde(deny_unknown_fields)]
+            #[allow(dead_code)]
+            struct Answer {
+                capital: String,
+            }
+            let output = OutputFormat::Json(JsonOutput {
+                name: "answer".to_owned(),
+                schema: json!({
+                    "type": "object",
+                    "properties": { "capital": { "type": "string" } },
+                    "required": ["capital"],
+                    "additionalProperties": false,
+                }),
+                require_schema: true,
+            });
+            let response = text2create_ai::run(
+                &adapter,
+                &request("What is the capital of France?", output),
+                Limits::default(),
+                &Cancellation::new(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+            println!("json: {:?}", response.json::<Answer>().unwrap());
+
+            let cancel = Cancellation::new();
+            let result = text2create_ai::run(
+                &adapter,
+                &request(
+                    "Count from 1 to 300, one number per line.",
+                    OutputFormat::Text,
+                ),
+                Limits::default(),
+                &cancel,
+                |_| cancel.cancel(),
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), ProviderError::Cancelled);
+            println!("cancelled after the first piece of text");
+        });
+        drop(key);
     }
 }

@@ -74,8 +74,9 @@ type Connector = dyn Fn(Option<&[u8]>, &ModelDescriptor) -> Result<Box<dyn Provi
 pub type ModelListing =
     Pin<Box<dyn Future<Output = Result<Vec<ModelDescriptor>, ProviderError>> + Send>>;
 
-/// Prepares a list of the models that a provider offers.
-type Lister = dyn Fn() -> Result<ModelListing, ProviderError> + Send + Sync;
+/// Prepares a list of the models that a provider offers, with the API key
+/// if the provider needs one.
+type Lister = dyn Fn(Option<&[u8]>) -> Result<ModelListing, ProviderError> + Send + Sync;
 
 /// The most models of a provider.
 pub const MAX_MODELS: usize = 500;
@@ -132,18 +133,19 @@ impl ProviderRegistration {
     }
 
     /// A provider whose models are listed when the application asks for
-    /// them, such as a local model server whose models the user installs.
-    /// It has no models until [`Registry::set_models`] stores some.
+    /// them, such as a local model server whose models the user installs, or
+    /// a cloud API whose models change often. It has no models until
+    /// [`Registry::set_models`] stores some.
     ///
-    /// `list` prepares a request for the provider's models; it must not send
-    /// anything itself. `connect` is like that of [`ProviderRegistration::new`],
+    /// `list` prepares a request for the provider's models, with the key as
+    /// for `connect`; it must not send anything itself. `connect` is like that of [`ProviderRegistration::new`],
     /// but also receives the descriptor of the requested model, because the
     /// adapter cannot know the models in advance.
     pub fn listed(
         id: &'static str,
         name: &'static str,
         key: KeyRequirement,
-        list: impl Fn() -> Result<ModelListing, ProviderError> + Send + Sync + 'static,
+        list: impl Fn(Option<&[u8]>) -> Result<ModelListing, ProviderError> + Send + Sync + 'static,
         connect: impl Fn(Option<&[u8]>, &ModelDescriptor) -> Result<Box<dyn Provider>, ProviderError>
         + Send
         + Sync
@@ -167,11 +169,16 @@ impl ProviderRegistration {
     }
 
     /// Prepares a list of the models that the provider offers now, or
-    /// returns `None` if its models are fixed. Nothing is sent until the
+    /// returns `None` if its models are fixed.
+    ///
+    /// The key is handled as by [`PreparedRequest::connect`]: a provider that
+    /// needs one fails with [`AiError::MissingKey`] without it, and a
+    /// provider that needs none is not given one. Nothing is sent until the
     /// list is awaited, and the result is not stored: the caller passes it
     /// to [`Registry::set_models`].
-    pub fn list_models(&self) -> Option<Result<ModelListing, ProviderError>> {
-        self.list.as_ref().map(|list| list())
+    pub fn list_models(&self, key: Option<&[u8]>) -> Option<Result<ModelListing, AiError>> {
+        let list = self.list.as_ref()?;
+        Some((|| Ok(list(self.key_for(key)?)?))())
     }
 
     /// Adds a connection check: a function that creates the adapter with the
@@ -215,14 +222,19 @@ impl ProviderRegistration {
                 }
                 .into());
             }
-            let key = match self.key {
-                KeyRequirement::ApiKey => Some(key.ok_or(AiError::MissingKey {
-                    provider: self.name,
-                })?),
-                KeyRequirement::None => None,
-            };
-            Ok(check(key, model)?)
+            Ok(check(self.key_for(key)?, model)?)
         })())
+    }
+
+    /// The key to give the adapter: the key if the provider needs one, and
+    /// nothing otherwise.
+    fn key_for<'k>(&self, key: Option<&'k [u8]>) -> Result<Option<&'k [u8]>, AiError> {
+        match self.key {
+            KeyRequirement::ApiKey => Ok(Some(key.ok_or(AiError::MissingKey {
+                provider: self.name,
+            })?)),
+            KeyRequirement::None => Ok(None),
+        }
     }
 
     /// The identifier of the provider.
