@@ -10,6 +10,12 @@
 //! connection test (#18) through [`AiSettingsService::connection_test`];
 //! both read the key from the Keychain each time, only to create the
 //! provider's adapter in the core, and return no key.
+//!
+//! Ollama (#19, ADR-0026) needs no key, and its models are the ones the user
+//! has installed: they are listed when the user asks
+//! ([`refresh_provider_models`]) and kept in memory. The description of the
+//! chosen model is saved with the choice, so that it can be used after a
+//! restart without listing the models again.
 
 use std::fs;
 use std::io;
@@ -18,10 +24,11 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use text2create_ai::service::{
-    AiError, AiRequest, ConnectedRequest, ConnectionCheck, KeyRequirement, ProviderRegistration,
-    Registry,
+    AiError, AiRequest, ConnectedRequest, ConnectionCheck, KeyRequirement, ModelListing,
+    ProviderRegistration, Registry,
 };
 use text2create_ai::{ModelDescriptor, ProviderError, StructuredOutput};
+use text2create_providers::ollama::{self, Ollama};
 use text2create_providers::openai::{self, OpenAi};
 
 use crate::secrets::{ApiKey, SecretStore, StoreFailure};
@@ -36,12 +43,12 @@ const SETTINGS_VERSION: u32 = 1;
 /// their adapter crates (ADR-0020, ADR-0022). Their identifiers are used in
 /// commands and as the Keychain accounts.
 pub fn providers() -> Registry {
-    providers_at(openai::ENDPOINT)
+    providers_at(openai::ENDPOINT, ollama::ENDPOINT)
 }
 
-/// The providers, with OpenAI at `openai_endpoint`; tests use a local
-/// server.
-fn providers_at(openai_endpoint: &str) -> Registry {
+/// The providers, with OpenAI and Ollama at these endpoints; tests use local
+/// servers.
+fn providers_at(openai_endpoint: &str, ollama_endpoint: &str) -> Registry {
     let connect_at = openai_endpoint.to_owned();
     let check_at = openai_endpoint.to_owned();
     let openai = ProviderRegistration::new(
@@ -61,10 +68,37 @@ fn providers_at(openai_endpoint: &str) -> Registry {
             async move { adapter.check_connection(&model).await },
         ))
     });
+    let (list_at, connect_at, check_at) = (
+        ollama_endpoint.to_owned(),
+        ollama_endpoint.to_owned(),
+        ollama_endpoint.to_owned(),
+    );
+    let ollama = ProviderRegistration::listed(
+        "ollama",
+        "Ollama",
+        KeyRequirement::None,
+        move || {
+            let adapter = Ollama::with_endpoint(&list_at, Vec::new())?;
+            Ok(Box::pin(async move { adapter.list_models().await }))
+        },
+        move |_, model| {
+            let adapter = Ollama::with_endpoint(&connect_at, vec![model.clone()])?;
+            Ok(Box::new(adapter))
+        },
+    )
+    .with_connection_check(move |_, model| {
+        let adapter = Ollama::with_endpoint(&check_at, Vec::new())?;
+        let model = model.to_owned();
+        Ok(Box::pin(
+            async move { adapter.check_connection(&model).await },
+        ))
+    });
     let mut registry = Registry::new();
-    registry
-        .register(openai)
-        .expect("provider identifiers are unique");
+    for provider in [openai, ollama] {
+        registry
+            .register(provider)
+            .expect("provider identifiers are unique");
+    }
     registry
 }
 
@@ -80,8 +114,15 @@ pub struct AiSettingsView {
 pub struct ProviderView {
     pub id: &'static str,
     pub name: &'static str,
-    /// Whether an API key for this provider is in the Keychain.
+    /// Whether the provider needs an API key. A provider without one, such
+    /// as Ollama, runs its models on this computer.
+    pub needs_key: bool,
+    /// Whether an API key for this provider is in the Keychain. Always
+    /// false for a provider that needs none.
     pub key_stored: bool,
+    /// Whether the models are listed when the user asks
+    /// ([`refresh_provider_models`]) instead of being fixed.
+    pub lists_models: bool,
     pub models: Vec<ModelView>,
 }
 
@@ -103,14 +144,64 @@ impl From<&ModelDescriptor> for ModelView {
             id: model.id.clone(),
             context_tokens: model.context_tokens,
             max_output_tokens: model.max_output_tokens,
-            structured_output: match model.structured_output {
-                StructuredOutput::None => "none",
-                StructuredOutput::JsonObject => "json_object",
-                StructuredOutput::JsonSchema => "json_schema",
-            },
+            structured_output: structured_output_name(model.structured_output),
             tool_calling: model.tool_calling,
             streaming: model.streaming,
         }
+    }
+}
+
+fn structured_output_name(structured_output: StructuredOutput) -> &'static str {
+    match structured_output {
+        StructuredOutput::None => "none",
+        StructuredOutput::JsonObject => "json_object",
+        StructuredOutput::JsonSchema => "json_schema",
+    }
+}
+
+/// The description of a chosen model whose provider lists its models, as
+/// saved in [`SETTINGS_FILE`]. It is not a secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedModel {
+    id: String,
+    context_tokens: u32,
+    max_output_tokens: u32,
+    /// `none`, `json_object`, or `json_schema`.
+    structured_output: String,
+    tool_calling: bool,
+    streaming: bool,
+}
+
+impl From<&ModelDescriptor> for SavedModel {
+    fn from(model: &ModelDescriptor) -> Self {
+        Self {
+            id: model.id.clone(),
+            context_tokens: model.context_tokens,
+            max_output_tokens: model.max_output_tokens,
+            structured_output: structured_output_name(model.structured_output).to_owned(),
+            tool_calling: model.tool_calling,
+            streaming: model.streaming,
+        }
+    }
+}
+
+impl SavedModel {
+    fn descriptor(self) -> Option<ModelDescriptor> {
+        let structured_output = match self.structured_output.as_str() {
+            "none" => StructuredOutput::None,
+            "json_object" => StructuredOutput::JsonObject,
+            "json_schema" => StructuredOutput::JsonSchema,
+            _ => return None,
+        };
+        Some(ModelDescriptor {
+            id: self.id,
+            context_tokens: self.context_tokens,
+            max_output_tokens: self.max_output_tokens,
+            structured_output,
+            tool_calling: self.tool_calling,
+            streaming: self.streaming,
+        })
     }
 }
 
@@ -135,6 +226,10 @@ pub struct ConnectionTest {
 struct SettingsFile {
     version: u32,
     selected: Option<ModelChoice>,
+    /// The description of the chosen model, if its provider lists its
+    /// models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<SavedModel>,
 }
 
 /// Provider keys and the model choice.
@@ -160,12 +255,29 @@ const UNKNOWN_PROVIDER: &str = "This provider is not supported.";
 impl AiSettingsService {
     /// A service that stores keys in `store` and the model choice in
     /// `directory`.
+    ///
+    /// If the chosen model belongs to a provider that lists its models, its
+    /// saved description becomes that provider's only model until the
+    /// models are listed again.
     pub fn new(store: Box<dyn SecretStore>, directory: PathBuf, providers: Registry) -> Self {
-        Self {
+        let mut service = Self {
             store,
             directory,
             providers,
+        };
+        if let Some(SettingsFile {
+            selected: Some(choice),
+            model: Some(saved),
+            ..
+        }) = service.read_settings()
+            && saved.id == choice.model
+            && let Some(descriptor) = saved.descriptor()
+        {
+            service
+                .providers
+                .set_models(&choice.provider, vec![descriptor]);
         }
+        service
     }
 
     /// The providers, whether a key is stored for each, and the chosen
@@ -173,13 +285,17 @@ impl AiSettingsService {
     pub fn view(&self) -> Result<AiSettingsView, String> {
         let mut providers = Vec::with_capacity(self.providers.providers().len());
         for provider in self.providers.providers() {
-            let key_stored = self.store.contains(provider.id()).map_err(|failure| {
-                format!("The Keychain could not be checked for API keys ({failure}).")
-            })?;
+            let needs_key = provider.key() == KeyRequirement::ApiKey;
+            let key_stored = needs_key
+                && self.store.contains(provider.id()).map_err(|failure| {
+                    format!("The Keychain could not be checked for API keys ({failure}).")
+                })?;
             providers.push(ProviderView {
                 id: provider.id(),
                 name: provider.name(),
+                needs_key,
                 key_stored,
+                lists_models: provider.lists_models(),
                 models: provider.models().iter().map(ModelView::from).collect(),
             });
         }
@@ -193,6 +309,9 @@ impl AiSettingsService {
     /// Saves the key of a provider in the Keychain, replacing a stored one.
     pub fn save_key(&self, provider: &str, key: ApiKey) -> Result<AiSettingsView, String> {
         let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
+        if provider.key() == KeyRequirement::None {
+            return Err(format!("{} needs no API key.", provider.name()));
+        }
         self.store.save(provider.id(), &key).map_err(|failure| {
             format!("The API key could not be saved in the Keychain ({failure}).")
         })?;
@@ -222,6 +341,7 @@ impl AiSettingsService {
                 provider: provider.id().to_owned(),
                 model: model.id.clone(),
             }),
+            model: provider.lists_models().then(|| SavedModel::from(model)),
         };
         self.write_settings(&file)
             .map_err(|e| format!("The model choice could not be saved ({e})."))?;
@@ -243,7 +363,16 @@ impl AiSettingsService {
             .filter(|c| c.provider == provider.id() && provider.model(&c.model).is_some())
             .map(|c| c.model)
             .or_else(|| provider.models().first().map(|m| m.id.clone()))
-            .ok_or("No models are available for this provider.")?;
+            .ok_or_else(|| {
+                if provider.lists_models() {
+                    format!(
+                        "No models of {} are listed yet. Refresh the list of models first.",
+                        provider.name()
+                    )
+                } else {
+                    "No models are available for this provider.".to_owned()
+                }
+            })?;
         let key = match provider.key() {
             KeyRequirement::ApiKey => Some(
                 self.store
@@ -264,6 +393,49 @@ impl AiSettingsService {
             other => format!("The connection test failed: {other}."),
         })?;
         Ok((check, model))
+    }
+
+    /// Prepares a list of the models that a provider offers now. Nothing is
+    /// sent until it is awaited; the result is stored with
+    /// [`AiSettingsService::update_models`].
+    pub fn model_listing(&self, provider: &str) -> Result<ModelListing, String> {
+        let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?;
+        provider
+            .list_models()
+            .ok_or_else(|| format!("The models of {} cannot be listed.", provider.name()))?
+            .map_err(|e| models_not_listed(&e))
+    }
+
+    /// Replaces the models of a provider that lists its models with the
+    /// result of [`AiSettingsService::model_listing`]. If the chosen model
+    /// is among them, its saved description is updated; if it is not, it
+    /// is no longer chosen in the view, and requests fail until the user
+    /// chooses another model.
+    pub fn update_models(
+        &mut self,
+        provider: &str,
+        models: Vec<ModelDescriptor>,
+    ) -> Result<AiSettingsView, String> {
+        let provider = self.provider(provider).ok_or(UNKNOWN_PROVIDER)?.id();
+        let choice = self.read_choice().filter(|c| c.provider == provider);
+        let kept = self
+            .providers
+            .set_models(provider, models)
+            .ok_or("The models of this provider cannot be listed.")?;
+        let chosen = choice
+            .as_ref()
+            .and_then(|c| kept.iter().find(|m| m.id == c.model))
+            .map(SavedModel::from);
+        if let (Some(choice), Some(saved)) = (choice, chosen) {
+            let file = SettingsFile {
+                version: SETTINGS_VERSION,
+                selected: Some(choice),
+                model: Some(saved),
+            };
+            self.write_settings(&file)
+                .map_err(|e| format!("The model choice could not be saved ({e})."))?;
+        }
+        self.view()
     }
 
     /// Prepares a request for the chosen model and creates the adapter of
@@ -313,11 +485,14 @@ impl AiSettingsService {
     /// The saved choice. A missing, unreadable, or invalid file means that
     /// no model is chosen; it is replaced when the user chooses one.
     fn read_choice(&self) -> Option<ModelChoice> {
+        self.read_settings()?.selected
+    }
+
+    /// The settings file, if it can be read and has this version.
+    fn read_settings(&self) -> Option<SettingsFile> {
         let text = fs::read(self.directory.join(SETTINGS_FILE)).ok()?;
         let file: SettingsFile = serde_json::from_slice(&text).ok()?;
-        (file.version == SETTINGS_VERSION)
-            .then_some(file.selected)
-            .flatten()
+        (file.version == SETTINGS_VERSION).then_some(file)
     }
 
     /// Replaces the settings file: written next to it, then renamed over it.
@@ -337,6 +512,10 @@ fn lock(state: &AiSettingsState) -> Result<std::sync::MutexGuard<'_, AiSettingsS
     state
         .lock()
         .map_err(|_| "The settings are unavailable.".to_owned())
+}
+
+fn models_not_listed(error: &ProviderError) -> String {
+    format!("The models could not be listed: {error}.")
 }
 
 fn connection_failed(error: &ProviderError) -> String {
@@ -382,6 +561,19 @@ pub fn select_model(
     model: String,
 ) -> Result<AiSettingsView, String> {
     lock(&state)?.select_model(&provider, &model)
+}
+
+/// Lists the models that a provider offers now, such as the models installed
+/// in Ollama, and returns the settings with them. The settings are not
+/// locked while the provider answers.
+#[tauri::command]
+pub async fn refresh_provider_models(
+    state: tauri::State<'_, AiSettingsState>,
+    provider: String,
+) -> Result<AiSettingsView, String> {
+    let listing = lock(&state)?.model_listing(&provider)?;
+    let models = listing.await.map_err(|e| models_not_listed(&e))?;
+    lock(&state)?.update_models(&provider, models)
 }
 
 /// Tests that the provider accepts the stored key and offers the model.
@@ -612,10 +804,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_application_lists_openai_with_the_models_of_its_adapter() {
+    fn the_application_lists_openai_and_ollama() {
         let registry = providers();
         let providers = registry.providers();
-        assert_eq!(providers.len(), 1);
+        assert_eq!(providers.len(), 2);
         assert_eq!(
             (providers[0].id(), providers[0].name()),
             ("openai", "OpenAI")
@@ -624,6 +816,16 @@ pub(crate) mod tests {
         assert_eq!(providers[0].models(), openai::models());
         assert!(!providers[0].models().is_empty());
         assert!(providers[0].can_check_connection());
+        assert!(!providers[0].lists_models());
+
+        assert_eq!(
+            (providers[1].id(), providers[1].name()),
+            ("ollama", "Ollama")
+        );
+        assert_eq!(providers[1].key(), KeyRequirement::None);
+        assert!(providers[1].models().is_empty());
+        assert!(providers[1].lists_models());
+        assert!(providers[1].can_check_connection());
     }
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -637,7 +839,7 @@ pub(crate) mod tests {
     /// The application's providers, with OpenAI at a local test server, and
     /// another provider without a connection check.
     fn openai_at(server: &TestServer) -> Registry {
-        let mut providers = providers_at(server.url());
+        let mut providers = providers_at(server.url(), &closed_port());
         providers
             .register(ProviderRegistration::new(
                 "other",
@@ -648,6 +850,12 @@ pub(crate) mod tests {
             ))
             .unwrap();
         providers
+    }
+
+    /// An address on this computer where nothing listens.
+    fn closed_port() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
     }
 
     fn test_connection(
@@ -949,5 +1157,290 @@ pub(crate) mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, [SETTINGS_FILE]);
+    }
+}
+
+#[cfg(test)]
+mod ollama_tests {
+    use super::tests::TempDir;
+    use super::*;
+    use crate::secrets::memory::MemoryStore;
+    use serde_json::json;
+    use text2create_ai::{Cancellation, Limits, Message, OutputFormat};
+    use text2create_providers::test_server::{Reply, TestServer};
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn closed_port() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+    }
+
+    /// The application's providers with Ollama at `endpoint`.
+    fn service_at(dir: &TempDir, endpoint: &str) -> (AiSettingsService, MemoryStore) {
+        let store = MemoryStore::default();
+        let providers = providers_at(&closed_port(), endpoint);
+        let service = AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers);
+        (service, store)
+    }
+
+    fn tags(names: &[&str]) -> Reply {
+        let models: Vec<_> = names
+            .iter()
+            .map(|n| json!({ "name": n, "model": n }))
+            .collect();
+        Reply::json(200, &json!({ "models": models }).to_string())
+    }
+
+    fn show(context: u64) -> Reply {
+        let body = json!({
+            "model_info": {
+                "general.architecture": "llama",
+                "llama.context_length": context,
+            },
+            "capabilities": ["completion"],
+        });
+        Reply::json(200, &body.to_string())
+    }
+
+    fn refresh(service: &mut AiSettingsService) -> Result<AiSettingsView, String> {
+        let listing = service.model_listing("ollama")?;
+        let models = block_on(listing).map_err(|e| models_not_listed(&e))?;
+        service.update_models("ollama", models)
+    }
+
+    fn ollama(view: &AiSettingsView) -> &ProviderView {
+        view.providers.iter().find(|p| p.id == "ollama").unwrap()
+    }
+
+    fn model_ids(view: &AiSettingsView) -> Vec<&str> {
+        ollama(view).models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn installed_models_are_listed_chosen_and_kept_after_a_restart() {
+        let dir = TempDir::new("ollama-models");
+        let server = TestServer::start(vec![
+            tags(&["llama3.2:latest", "qwen3:8b"]),
+            show(131_072),
+            show(8_192),
+            // The request after the restart.
+            Reply::lines(&[
+                r#"{"message":{"role":"assistant","content":"ready"},"done":false}"#,
+                r#"{"done":true,"done_reason":"stop","prompt_eval_count":5,"eval_count":1}"#,
+            ]),
+        ]);
+        let (mut service, store) = service_at(&dir, server.url());
+
+        let view = service.view().unwrap();
+        let provider = ollama(&view);
+        assert!(!provider.needs_key && !provider.key_stored && provider.lists_models);
+        assert!(provider.models.is_empty());
+
+        let view = refresh(&mut service).unwrap();
+        assert_eq!(model_ids(&view), ["llama3.2:latest", "qwen3:8b"]);
+        assert_eq!(ollama(&view).models[0].context_tokens, 16_384);
+        assert_eq!(ollama(&view).models[1].max_output_tokens, 4_096);
+
+        let view = service.select_model("ollama", "qwen3:8b").unwrap();
+        assert_eq!(view.selected.unwrap().model, "qwen3:8b");
+        let file: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(file["model"]["id"], "qwen3:8b");
+        assert_eq!(file["model"]["context_tokens"], 8_192);
+        assert_eq!(file["model"]["structured_output"], "json_schema");
+
+        // After a restart, the chosen model can be used without listing the
+        // models again, and without a key.
+        let (restarted, _) = service_at(&dir, server.url());
+        let view = restarted.view().unwrap();
+        assert_eq!(view.selected.as_ref().unwrap().model, "qwen3:8b");
+        assert_eq!(model_ids(&view), ["qwen3:8b"]);
+        let connected = restarted
+            .prepare_request(AiRequest {
+                system: None,
+                messages: vec![Message::user("Reply with the word ready.")],
+                output: OutputFormat::Text,
+                max_output_tokens: Some(100),
+            })
+            .unwrap();
+        let response =
+            block_on(connected.run(Limits::default(), &Cancellation::new(), |_| {})).unwrap();
+        assert_eq!(
+            (response.provider, response.text.as_str()),
+            ("ollama", "ready")
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].path, "/v1/api/chat");
+        assert_eq!(requests[3].json()["options"]["num_ctx"], 8_192);
+        assert_eq!(requests[3].header("authorization"), None);
+        // The Keychain was never asked.
+        assert!(store.0.lock().unwrap().keys.is_empty());
+    }
+
+    #[test]
+    fn listing_again_replaces_the_models_and_updates_the_choice() {
+        let dir = TempDir::new("ollama-refresh");
+        let server = TestServer::start(vec![
+            tags(&["llama3.2:latest", "qwen3:8b"]),
+            show(4_096),
+            show(8_192),
+            // The chosen model now has a larger context.
+            tags(&["qwen3:8b"]),
+            show(32_768),
+            // The chosen model was removed.
+            tags(&["llama3.2:latest"]),
+            show(4_096),
+        ]);
+        let (mut service, _) = service_at(&dir, server.url());
+        refresh(&mut service).unwrap();
+        service.select_model("ollama", "qwen3:8b").unwrap();
+
+        let view = refresh(&mut service).unwrap();
+        assert_eq!(model_ids(&view), ["qwen3:8b"]);
+        assert_eq!(view.selected.unwrap().model, "qwen3:8b");
+        let file: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(file["model"]["context_tokens"], 16_384);
+
+        let view = refresh(&mut service).unwrap();
+        assert_eq!(model_ids(&view), ["llama3.2:latest"]);
+        assert_eq!(view.selected, None);
+        assert!(matches!(
+            service.prepare_request(AiRequest {
+                system: None,
+                messages: vec![Message::user("Hi")],
+                output: OutputFormat::Text,
+                max_output_tokens: None,
+            }),
+            Err(PrepareError::NoModelChosen)
+        ));
+    }
+
+    #[test]
+    fn a_stopped_ollama_is_reported_with_what_to_do() {
+        let dir = TempDir::new("ollama-stopped");
+        let endpoint = closed_port();
+        let (mut service, _) = service_at(&dir, &endpoint);
+        assert_eq!(
+            refresh(&mut service).unwrap_err(),
+            format!(
+                "The models could not be listed: the provider is not available: Ollama is not \
+                 running at {endpoint}; start the Ollama app or run `ollama serve`, then try \
+                 again."
+            )
+        );
+        // Nothing was changed.
+        assert!(ollama(&service.view().unwrap()).models.is_empty());
+        assert_eq!(
+            service.connection_test("ollama").err().unwrap(),
+            "No models of Ollama are listed yet. Refresh the list of models first."
+        );
+    }
+
+    #[test]
+    fn the_connection_test_checks_the_chosen_model_without_a_key() {
+        let dir = TempDir::new("ollama-connection");
+        let server = TestServer::start(vec![
+            tags(&["llama3.2:latest", "qwen3:8b"]),
+            show(4_096),
+            show(8_192),
+            show(8_192),
+            Reply::json(404, r#"{"error":"model 'qwen3:8b' not found"}"#),
+        ]);
+        let (mut service, _) = service_at(&dir, server.url());
+        refresh(&mut service).unwrap();
+        service.select_model("ollama", "qwen3:8b").unwrap();
+        let (check, model) = service.connection_test("ollama").unwrap();
+        assert_eq!(model, "qwen3:8b");
+        block_on(check).unwrap();
+        let (check, _) = service.connection_test("ollama").unwrap();
+        assert_eq!(
+            connection_failed(&block_on(check).unwrap_err()),
+            "The connection test failed: the model `qwen3:8b` is not available from this \
+             provider."
+        );
+        let requests = server.requests();
+        assert_eq!(requests[3].path, "/v1/api/show");
+        assert_eq!(requests[3].json(), json!({ "model": "qwen3:8b" }));
+    }
+
+    #[test]
+    fn keys_and_fixed_models_are_refused_where_they_do_not_apply() {
+        let dir = TempDir::new("ollama-refusals");
+        let (mut service, store) = service_at(&dir, &closed_port());
+        let key = crate::secrets::ApiKey::parse("sk-test-KNOWN-KEY-4f9c2a7e1b".to_owned()).unwrap();
+        assert_eq!(
+            service.save_key("ollama", key).unwrap_err(),
+            "Ollama needs no API key."
+        );
+        assert!(store.0.lock().unwrap().keys.is_empty());
+        assert_eq!(
+            service.model_listing("openai").err().unwrap(),
+            "The models of OpenAI cannot be listed."
+        );
+        assert_eq!(
+            service.model_listing("other").err().unwrap(),
+            UNKNOWN_PROVIDER
+        );
+        assert_eq!(
+            service
+                .update_models(
+                    "openai",
+                    vec![ModelDescriptor {
+                        id: "x".to_owned(),
+                        context_tokens: 10,
+                        max_output_tokens: 5,
+                        structured_output: StructuredOutput::JsonSchema,
+                        tool_calling: false,
+                        streaming: true,
+                    }]
+                )
+                .unwrap_err(),
+            "The models of this provider cannot be listed."
+        );
+        // A model that was never listed cannot be chosen.
+        assert!(service.select_model("ollama", "llama3.2:latest").is_err());
+    }
+
+    #[test]
+    fn a_saved_description_that_does_not_match_the_choice_is_ignored() {
+        let dir = TempDir::new("ollama-saved");
+        fs::create_dir_all(&dir.0).unwrap();
+        for (model, structured_output) in [("other:latest", "json_schema"), ("qwen3:8b", "xml")] {
+            let file = json!({
+                "version": 1,
+                "selected": { "provider": "ollama", "model": "qwen3:8b" },
+                "model": {
+                    "id": model, "context_tokens": 8192, "max_output_tokens": 4096,
+                    "structured_output": structured_output, "tool_calling": false,
+                    "streaming": true,
+                },
+            });
+            fs::write(dir.0.join(SETTINGS_FILE), file.to_string()).unwrap();
+            let (service, _) = service_at(&dir, &closed_port());
+            let view = service.view().unwrap();
+            assert_eq!(view.selected, None, "{model}");
+            assert!(ollama(&view).models.is_empty());
+        }
+        // A file of an earlier version, without a description, still works
+        // for OpenAI.
+        fs::write(
+            dir.0.join(SETTINGS_FILE),
+            r#"{"version":1,"selected":{"provider":"openai","model":"gpt-6-luna"}}"#,
+        )
+        .unwrap();
+        let (service, _) = service_at(&dir, &closed_port());
+        assert_eq!(
+            service.view().unwrap().selected.unwrap().model,
+            "gpt-6-luna"
+        );
     }
 }

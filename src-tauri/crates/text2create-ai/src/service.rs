@@ -22,6 +22,12 @@
 //! A provider can also register a connection check, which confirms that the
 //! provider accepts the key and offers a model without generating text
 //! ([`ProviderRegistration::check_connection`]).
+//!
+//! Most providers have a fixed list of models. A provider whose models
+//! depend on the user's computer, such as a local model server, is
+//! registered with [`ProviderRegistration::listed`] instead: it has no models
+//! until the application lists them ([`ProviderRegistration::list_models`])
+//! and stores the result with [`Registry::set_models`].
 
 use std::fmt;
 use std::future::Future;
@@ -57,9 +63,25 @@ pub enum KeyRequirement {
     None,
 }
 
-/// Creates the adapter of a provider, with the API key if the provider
-/// needs one.
-type Connector = dyn Fn(Option<&[u8]>) -> Result<Box<dyn Provider>, ProviderError> + Send + Sync;
+/// Creates the adapter of a provider for one of its models, with the API key
+/// if the provider needs one.
+type Connector = dyn Fn(Option<&[u8]>, &ModelDescriptor) -> Result<Box<dyn Provider>, ProviderError>
+    + Send
+    + Sync;
+
+/// A list of models that has been prepared and sends its requests when it is
+/// first polled. Dropping it aborts them.
+pub type ModelListing =
+    Pin<Box<dyn Future<Output = Result<Vec<ModelDescriptor>, ProviderError>> + Send>>;
+
+/// Prepares a list of the models that a provider offers.
+type Lister = dyn Fn() -> Result<ModelListing, ProviderError> + Send + Sync;
+
+/// The most models of a provider.
+pub const MAX_MODELS: usize = 500;
+
+/// The most characters of a model identifier.
+const MAX_MODEL_ID_CHARS: usize = 200;
 
 /// A connection check that has been prepared and sends its request when it
 /// is first polled. Dropping it aborts the request.
@@ -77,6 +99,7 @@ pub struct ProviderRegistration {
     key: KeyRequirement,
     connect: Arc<Connector>,
     check: Option<Box<Checker>>,
+    list: Option<Box<Lister>>,
 }
 
 impl ProviderRegistration {
@@ -102,9 +125,53 @@ impl ProviderRegistration {
             name,
             models,
             key,
+            connect: Arc::new(move |key, _: &ModelDescriptor| connect(key)),
+            check: None,
+            list: None,
+        }
+    }
+
+    /// A provider whose models are listed when the application asks for
+    /// them, such as a local model server whose models the user installs.
+    /// It has no models until [`Registry::set_models`] stores some.
+    ///
+    /// `list` prepares a request for the provider's models; it must not send
+    /// anything itself. `connect` is like that of [`ProviderRegistration::new`],
+    /// but also receives the descriptor of the requested model, because the
+    /// adapter cannot know the models in advance.
+    pub fn listed(
+        id: &'static str,
+        name: &'static str,
+        key: KeyRequirement,
+        list: impl Fn() -> Result<ModelListing, ProviderError> + Send + Sync + 'static,
+        connect: impl Fn(Option<&[u8]>, &ModelDescriptor) -> Result<Box<dyn Provider>, ProviderError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            models: Vec::new(),
+            key,
             connect: Arc::new(connect),
             check: None,
+            list: Some(Box::new(list)),
         }
+    }
+
+    /// Whether the provider's models are listed when the application asks
+    /// for them ([`ProviderRegistration::listed`]).
+    pub fn lists_models(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// Prepares a list of the models that the provider offers now, or
+    /// returns `None` if its models are fixed. Nothing is sent until the
+    /// list is awaited, and the result is not stored: the caller passes it
+    /// to [`Registry::set_models`].
+    pub fn list_models(&self) -> Option<Result<ModelListing, ProviderError>> {
+        self.list.as_ref().map(|list| list())
     }
 
     /// Adds a connection check: a function that creates the adapter with the
@@ -192,6 +259,7 @@ impl fmt::Debug for ProviderRegistration {
             .field("models", &self.models)
             .field("key", &self.key)
             .field("connection_check", &self.check.is_some())
+            .field("lists_models", &self.list.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -232,6 +300,44 @@ impl Registry {
         self.providers.iter().find(|p| p.id == id)
     }
 
+    /// Replaces the models of a provider whose models are listed
+    /// ([`ProviderRegistration::listed`]), and returns the models that were
+    /// kept.
+    ///
+    /// The descriptors come from outside the application, so they are
+    /// checked: a model without an identifier or with an identifier longer
+    /// than 200 characters or with control characters, a model whose
+    /// output limit is zero or larger than its context, and a repeated
+    /// identifier are left out, and at most [`MAX_MODELS`] are kept.
+    /// Returns `None`, and changes nothing, for an unknown provider or one
+    /// with a fixed list of models.
+    pub fn set_models(
+        &mut self,
+        provider: &str,
+        models: Vec<ModelDescriptor>,
+    ) -> Option<&[ModelDescriptor]> {
+        let registration = self
+            .providers
+            .iter_mut()
+            .find(|p| p.id == provider && p.list.is_some())?;
+        let mut kept: Vec<ModelDescriptor> = Vec::new();
+        for model in models {
+            if kept.len() == MAX_MODELS {
+                break;
+            }
+            let valid_id = !model.id.is_empty()
+                && model.id.chars().count() <= MAX_MODEL_ID_CHARS
+                && !model.id.chars().any(char::is_control);
+            let valid_limits =
+                model.max_output_tokens > 0 && model.max_output_tokens <= model.context_tokens;
+            if valid_id && valid_limits && !kept.iter().any(|m| m.id == model.id) {
+                kept.push(model);
+            }
+        }
+        registration.models = kept;
+        Some(&registration.models)
+    }
+
     /// Validates a request for a model of a provider.
     ///
     /// Refuses an unknown provider or model, a request that is empty, too
@@ -257,6 +363,7 @@ impl Registry {
             name: registration.name,
             key: registration.key,
             connect: Arc::clone(&registration.connect),
+            model: descriptor.clone(),
             request,
         })
     }
@@ -340,6 +447,7 @@ pub struct PreparedRequest {
     name: &'static str,
     key: KeyRequirement,
     connect: Arc<Connector>,
+    model: ModelDescriptor,
     request: ChatRequest,
 }
 
@@ -374,7 +482,7 @@ impl PreparedRequest {
             })?),
             KeyRequirement::None => None,
         };
-        let adapter = (self.connect)(key)?;
+        let adapter = (self.connect)(key, &self.model)?;
         Ok(ConnectedRequest {
             provider: self.provider,
             adapter,

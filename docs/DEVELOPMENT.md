@@ -117,6 +117,25 @@ The automated tests of the OpenAI adapter ([ADR-0022](DECISIONS.md#adr-0022-open
 5. Remove the key in **AI settings** and test again: the test is not offered without a stored key.
 6. Repeat steps 1 to 3 with the bundled application (`npm run tauri -- build --bundles app`).
 
+## Testing the Ollama Adapter
+
+The automated tests of the Ollama adapter ([ADR-0026](DECISIONS.md#adr-0026-ollama-adapter-and-listed-models)) use a local server with responses in the form of Ollama's API and need no Ollama installation. Check a real installation by hand after changes to `src-tauri/crates/text2create-providers/src/ollama.rs` or the AI settings. Requests to Ollama cost nothing, but a model download takes several gigabytes, and a model needs memory while it runs.
+
+1. Install Ollama from [ollama.com](https://ollama.com), start it, and install a model, for example:
+
+   ```sh
+   ollama pull llama3.2
+   ```
+
+   Models worth trying are `llama3.2` (3B, small and fast), `llama3.1:8b`, and `gemma3:12b` on a Mac with 16 GB of memory or more. These are suggestions, not tested recommendations: local models vary widely, and small models often miss requirements or answer with fewer details than cloud models.
+2. Start the application with `npm run tauri dev`, open **AI settings**, and choose **Ollama**. There is no key field. Select **Refresh models**: the installed models are listed (embedding models are left out). Choose one; its context is at most 16,384 tokens.
+3. Select **Test connection**: the screen says that Ollama is running and has the model.
+4. Create a project and use the composer (see [Testing the Project Composer](#testing-the-project-composer)). The first request may wait while Ollama loads the model. A structured request returns proposed requirements, or a clear failure if the model's answer cannot be used; nothing is changed then.
+5. Select **Cancel** while a request is running: the composer says that nothing was changed, and Ollama stops generating (`ollama ps` shows the model still loaded, but idle).
+6. Quit Ollama (from its menu bar icon, or stop `ollama serve`) and select **Refresh models** and **Find requirements** again: both say that Ollama is not running at `http://127.0.0.1:11434` and how to start it.
+7. Restart the application: the chosen model is still chosen and can be used without refreshing. Remove the model with `ollama rm <model>` and select **Refresh models**: the model is no longer chosen.
+8. Record the Ollama version (`ollama --version`), the model, and the results in the pull request.
+
 ## Evaluating Requirement Extraction and Clarification
 
 The automated tests of requirement extraction and clarification ([ADR-0024](DECISIONS.md#adr-0024-requirement-extraction-and-the-understand-crate), [ADR-0025](DECISIONS.md#adr-0025-clarification-questions)) use hand-written answers. After changes to the prompt (`src-tauri/crates/text2create-understand/prompts/`), the schema, or the validation, or when a new model is added, evaluate the real model by hand. This sends one request per committed example in `src-tauri/crates/text2create-understand/fixtures/requirements/`, and one more for each example with open questions, which OpenAI bills.
@@ -132,9 +151,9 @@ The automated tests of requirement extraction and clarification ([ADR-0024](DECI
 
 ## Testing the Project Composer
 
-The component tests of the composer (#22) replace the Rust core with a mock. After changes to the composer, extraction, or clarification, test it end to end with a real provider. Each step sends one request, which OpenAI bills.
+The component tests of the composer (#22) replace the Rust core with a mock. After changes to the composer, extraction, or clarification, test it end to end with a real provider. Each step sends one request, which OpenAI bills; requests to Ollama cost nothing.
 
-1. Save an OpenAI API key and choose a model in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)).
+1. Save an OpenAI API key and choose a model in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)), or choose a model of Ollama (see [Testing the Ollama Adapter](#testing-the-ollama-adapter)).
 2. Create a project, describe an ESP32 or Arduino project in a sentence or two under **Describe your project**, and select **Find requirements**. The composer shows the progress, then how many proposed requirements were added, and the questions; the requirements list shows the new requirements, with technical details hidden.
 3. Answer one question, use the suggestion for another, skip a third, and select **Send answers**. The requirements change, and the origin in their technical details names the question and the answer. Answer any further questions, or select **Use the suggestions and finish**.
 4. Start another description and select **Cancel** while it is waiting: the composer says that nothing was changed, and the requirements are unchanged.

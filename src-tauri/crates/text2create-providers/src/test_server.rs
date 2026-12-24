@@ -30,6 +30,9 @@ pub enum Reply {
     /// connection is then kept open until the client closes it; otherwise
     /// the server closes it.
     Events { chunks: Vec<Vec<u8>>, hold: bool },
+    /// A `200` response of newline-delimited JSON, sent like
+    /// [`Reply::Events`].
+    Lines { chunks: Vec<Vec<u8>>, hold: bool },
 }
 
 impl Reply {
@@ -62,6 +65,18 @@ impl Reply {
             chunks: data
                 .iter()
                 .map(|d| format!("data: {d}\n\n").into_bytes())
+                .collect(),
+            hold: false,
+        }
+    }
+
+    /// A stream of JSON lines, each sent as one chunk, closed by the server
+    /// at the end.
+    pub fn lines(lines: &[&str]) -> Self {
+        Self::Lines {
+            chunks: lines
+                .iter()
+                .map(|l| format!("{l}\n").into_bytes())
                 .collect(),
             hold: false,
         }
@@ -152,6 +167,11 @@ fn serve(stream: TcpStream, reply: Reply, recorded: &Mutex<Vec<Recorded>>, close
     };
     recorded.lock().unwrap().push(request);
     let mut stream = stream;
+    let content_type = if matches!(reply, Reply::Events { .. }) {
+        "text/event-stream"
+    } else {
+        "application/x-ndjson"
+    };
     match reply {
         Reply::Full {
             status,
@@ -169,10 +189,11 @@ fn serve(stream: TcpStream, reply: Reply, recorded: &Mutex<Vec<Recorded>>, close
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&body);
         }
-        Reply::Events { chunks, hold } => {
+        Reply::Events { chunks, hold } | Reply::Lines { chunks, hold } => {
             // Without a length, the body ends when the connection closes.
-            let head =
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n"
+            );
             if stream.write_all(head.as_bytes()).is_err() {
                 return;
             }

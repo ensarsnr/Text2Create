@@ -55,6 +55,16 @@ impl Endpoint {
         })
     }
 
+    /// Whether the endpoint is plain HTTP on this computer.
+    pub(crate) fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// The URL without a trailing slash.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
     /// The URL of a path below the base, such as `/responses`.
     pub(crate) fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)

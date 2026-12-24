@@ -1,12 +1,15 @@
 // Provider API keys and the model choice (#17, ADR-0021). A key is sent to
 // the Rust core once, when it is saved, and is kept only in the macOS
 // Keychain; this screen never receives it back and does not store it. The
-// connection test (#18) runs in the core with the stored key.
+// connection test (#18) runs in the core with the stored key. A local
+// provider such as Ollama (#19) needs no key; its models are the ones the
+// user installed, listed when the user asks.
 
 import { useEffect, useState } from "react";
 import {
   aiSettings,
   errorMessage,
+  refreshProviderModels,
   removeProviderKey,
   saveProviderKey,
   selectModel,
@@ -63,7 +66,8 @@ export function AiSettingsScreen({ onBack }: Props) {
           <h1>AI settings</h1>
           <p className="muted">
             Choose the AI provider and model that Text2Create uses. API keys are stored in the
-            macOS Keychain and are never shown again.
+            macOS Keychain and are never shown again. Local models run on this Mac and need no
+            key.
           </p>
         </header>
         {loadError && (
@@ -75,7 +79,9 @@ export function AiSettingsScreen({ onBack }: Props) {
         {settings && provider && (
           <>
             <section className="panel" aria-labelledby="provider-title">
-              <h2 id="provider-title">Provider and API key</h2>
+              <h2 id="provider-title">
+                {provider.needs_key ? "Provider and API key" : "Local provider"}
+              </h2>
               <div className="field">
                 <label htmlFor="provider">Provider</label>
                 <select
@@ -90,7 +96,11 @@ export function AiSettingsScreen({ onBack }: Props) {
                   ))}
                 </select>
               </div>
-              <ProviderKey key={provider.id} provider={provider} onChanged={setSettings} />
+              {provider.needs_key ? (
+                <ProviderKey key={provider.id} provider={provider} onChanged={setSettings} />
+              ) : (
+                <LocalProvider key={provider.id} provider={provider} />
+              )}
             </section>
             <ModelPanel
               key={`model-${provider.id}`}
@@ -254,6 +264,61 @@ function ProviderKey({
   );
 }
 
+function LocalProvider({ provider }: { provider: ProviderInfo }) {
+  const [testing, setTesting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+
+  async function test() {
+    setTesting(true);
+    setError(null);
+    setDone(null);
+    try {
+      const result = await testProviderConnection(provider.id);
+      setDone(`The connection works: ${provider.name} is running and has ${result.model}.`);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  return (
+    <>
+      <p>
+        <span className="tag">Runs on this Mac · No API key needed</span>
+      </p>
+      <p className="muted small">
+        {provider.name} runs models on this Mac, so projects are not sent to a cloud provider.
+        Install {provider.name} and a model yourself, for example with{" "}
+        <code>ollama pull llama3.2</code>, and keep {provider.name} running while you use it.
+      </p>
+      <p className="muted small">
+        Local models follow the requested answer format, but their answers are often less
+        reliable than those of cloud models, and small models often miss details. Every answer is
+        checked before it is used, and an unusable answer changes nothing.
+      </p>
+      {provider.models.length > 0 && (
+        <div className="actions">
+          <button type="button" onClick={() => void test()} disabled={testing}>
+            {testing ? "Testing…" : "Test connection"}
+          </button>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="message error">
+          {error}
+        </p>
+      )}
+      {done && (
+        <p role="status" className="message">
+          {done}
+        </p>
+      )}
+    </>
+  );
+}
+
 function ModelPanel({
   provider,
   selected,
@@ -264,13 +329,38 @@ function ModelPanel({
   onChanged: (settings: AiSettings) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
   const current = selected?.provider === provider.id ? selected.model : "";
   const model = provider.models.find((m) => m.id === current);
+
+  async function refresh() {
+    setBusy(true);
+    setRefreshing(true);
+    setError(null);
+    setDone(null);
+    try {
+      const result = await refreshProviderModels(provider.id);
+      onChanged(result);
+      const count = result.providers.find((p) => p.id === provider.id)?.models.length ?? 0;
+      setDone(
+        count === 0
+          ? `${provider.name} has no models that can answer requests.`
+          : `${provider.name} has ${count} ${count === 1 ? "model" : "models"}.`,
+      );
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+      setRefreshing(false);
+    }
+  }
 
   async function choose(id: string) {
     setBusy(true);
     setError(null);
+    setDone(null);
     try {
       onChanged(await selectModel(provider.id, id));
     } catch (e) {
@@ -283,12 +373,19 @@ function ModelPanel({
   return (
     <section className="panel" aria-labelledby="model-title">
       <h2 id="model-title">Model choice</h2>
-      {provider.models.length === 0 ? (
+      {provider.models.length === 0 && provider.lists_models && (
+        <p className="muted">
+          No models of {provider.name} are listed. Start {provider.name}, install a model, and
+          refresh the list.
+        </p>
+      )}
+      {provider.models.length === 0 && !provider.lists_models && (
         <p className="muted">
           No models are available for {provider.name} yet. They become available with its
           adapter.
         </p>
-      ) : (
+      )}
+      {provider.models.length > 0 && (
         <div className="field">
           <label htmlFor="model">Model</label>
           <select
@@ -306,6 +403,13 @@ function ModelPanel({
           </select>
         </div>
       )}
+      {provider.lists_models && (
+        <div className="actions">
+          <button type="button" onClick={() => void refresh()} disabled={busy}>
+            {refreshing ? "Refreshing…" : "Refresh models"}
+          </button>
+        </div>
+      )}
       {model && (
         <ul className="acceptance" aria-label="Model capabilities">
           <li>Context: {model.context_tokens.toLocaleString("en-US")} tokens</li>
@@ -318,6 +422,11 @@ function ModelPanel({
       {error && (
         <p role="alert" className="message error">
           {error}
+        </p>
+      )}
+      {done && (
+        <p role="status" className="message">
+          {done}
         </p>
       )}
     </section>

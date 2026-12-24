@@ -20,6 +20,7 @@ fn main() {
             "remove_provider_key",
             "select_model",
             "test_provider_connection",
+            "refresh_provider_models",
             "run_ai_request",
             "cancel_ai_request",
             "extract_requirements",

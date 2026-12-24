@@ -41,7 +41,16 @@ function model(id: string, overrides: Partial<ModelInfo> = {}): ModelInfo {
 
 function settings(keyStored: boolean, models: ModelInfo[] = []): AiSettings {
   return {
-    providers: [{ id: "openai", name: "OpenAI", key_stored: keyStored, models }],
+    providers: [
+      {
+        id: "openai",
+        name: "OpenAI",
+        needs_key: true,
+        key_stored: keyStored,
+        lists_models: false,
+        models,
+      },
+    ],
     selected: null,
   };
 }
@@ -273,5 +282,124 @@ describe("AI settings", () => {
     expect(alert.textContent).toContain("The settings could not be loaded.");
     expect(alert.textContent).toContain("Keychain error -25308");
     await waitFor(() => expect(screen.queryByLabelText("Provider")).toBeNull());
+  });
+});
+
+const OLLAMA_MODELS = [
+  model("llama3.2:latest", { context_tokens: 16384, max_output_tokens: 8192 }),
+  model("qwen3:8b", { context_tokens: 8192, max_output_tokens: 4096, tool_calling: true }),
+];
+
+function localSettings(models: ModelInfo[] = [], selected: string | null = null): AiSettings {
+  return {
+    providers: [
+      settings(false).providers[0],
+      {
+        id: "ollama",
+        name: "Ollama",
+        needs_key: false,
+        key_stored: false,
+        lists_models: true,
+        models,
+      },
+    ],
+    selected: selected ? { provider: "ollama", model: selected } : null,
+  };
+}
+
+async function chooseOllama() {
+  await openSettings();
+  fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "ollama" } });
+  await screen.findByText("Runs on this Mac · No API key needed");
+}
+
+describe("AI settings for Ollama", () => {
+  it("needs no key, lists the installed models, and chooses one", async () => {
+    let current = localSettings();
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => current,
+      refresh_provider_models: () => {
+        current = localSettings(OLLAMA_MODELS);
+        return current;
+      },
+      select_model: (args) => {
+        current = localSettings(OLLAMA_MODELS, (args as { model: string }).model);
+        return current;
+      },
+      test_provider_connection: () => ({ model: "qwen3:8b" }),
+    });
+    await chooseOllama();
+    expect(screen.queryByLabelText(/API key$/, { selector: "input" })).toBeNull();
+    expect(screen.getByRole("heading", { level: 2, name: "Local provider" })).toBeTruthy();
+    expect(screen.getByText(/often less reliable than those of cloud models/)).toBeTruthy();
+    expect(screen.getByText(/No models of Ollama are listed/)).toBeTruthy();
+    // Nothing to test before a model is listed.
+    expect(screen.queryByRole("button", { name: "Test connection" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    await screen.findByText("Ollama has 2 models.");
+    expect(calls.filter((c) => c.cmd === "refresh_provider_models")).toEqual([
+      { cmd: "refresh_provider_models", args: { provider: "ollama" } },
+    ]);
+    const options = within(screen.getByLabelText<HTMLSelectElement>("Model"))
+      .getAllByRole("option")
+      .map((o) => o.textContent);
+    expect(options).toEqual(["Choose a model", "llama3.2:latest", "qwen3:8b"]);
+
+    fireEvent.change(screen.getByLabelText("Model"), { target: { value: "qwen3:8b" } });
+    const capabilities = await screen.findByRole("list", { name: "Model capabilities" });
+    expect(within(capabilities).getByText("Context: 8,192 tokens")).toBeTruthy();
+    expect(within(capabilities).getByText("Can call tools")).toBeTruthy();
+    expect(calls.filter((c) => c.cmd === "select_model")).toEqual([
+      { cmd: "select_model", args: { provider: "ollama", model: "qwen3:8b" } },
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await screen.findByText("The connection works: Ollama is running and has qwen3:8b.");
+    expect(calls.some((c) => c.cmd === "save_provider_key")).toBe(false);
+  });
+
+  it("explains how to start Ollama when it is not running", async () => {
+    const message =
+      "The models could not be listed: the provider is not available: Ollama is not running at " +
+      "http://127.0.0.1:11434; start the Ollama app or run `ollama serve`, then try again.";
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => localSettings(),
+      refresh_provider_models: () => {
+        throw message;
+      },
+    });
+    await chooseOllama();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(screen.getByText(/No models of Ollama are listed/)).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Refresh models" }).disabled).toBe(
+      false,
+    );
+  });
+
+  it("says when Ollama has no models that can answer", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => localSettings(),
+      refresh_provider_models: () => localSettings(),
+    });
+    await chooseOllama();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    await screen.findByText("Ollama has no models that can answer requests.");
+  });
+
+  it("keeps a chosen model that was listed before a restart", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => localSettings([OLLAMA_MODELS[1]], "qwen3:8b"),
+    });
+    await openSettings();
+    // The chosen model's provider is shown first.
+    await screen.findByText("Runs on this Mac · No API key needed");
+    expect(screen.getByLabelText<HTMLSelectElement>("Model").value).toBe("qwen3:8b");
+    expect(screen.getByRole("button", { name: "Refresh models" })).toBeTruthy();
   });
 });
