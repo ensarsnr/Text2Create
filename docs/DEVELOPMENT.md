@@ -117,6 +117,23 @@ The automated tests of the OpenAI adapter ([ADR-0022](DECISIONS.md#adr-0022-open
 5. Remove the key in **AI settings** and test again: the test is not offered without a stored key.
 6. Repeat steps 1 to 3 with the bundled application (`npm run tauri -- build --bundles app`).
 
+## Testing the Gemini Adapter
+
+The automated tests of the Gemini adapter ([ADR-0027](DECISIONS.md#adr-0027-gemini-adapter)) use a local server with responses in the form of Gemini's documented API and never reach Google. Check the real API by hand after changes to `src-tauri/crates/text2create-providers/src/gemini.rs` or the AI settings. These steps need a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) and send a few small requests, which Google bills or counts against the free tier.
+
+1. Start the application with `npm run tauri dev`, open **AI settings**, choose **Gemini**, and save the key.
+2. Select **Refresh models**: the Gemini text models of the key are listed (image, speech, embedding, and live models are left out). Choose a Flash model.
+3. Select **Test connection**: the screen says that Gemini accepted the key and offers the model.
+4. Run the ignored live test, which reads the key from the Keychain, lists the models, runs a connection test, streams a short text answer, requests schema-constrained JSON, and cancels a request after its first piece of text. It uses the first listed Flash model; set `T2C_GEMINI_MODEL` to test another listed model. macOS may ask whether the test may read the key.
+
+   ```sh
+   cd src-tauri && cargo test --lib gemini_live_requests -- --ignored --nocapture
+   ```
+
+5. Use the composer with the Gemini model (see [Testing the Project Composer](#testing-the-project-composer)), and cancel one request while it runs.
+6. Replace the key with an invalid one and select **Refresh models**: the screen says that the provider did not accept the API key, without repeating the key. Save the real key again.
+7. Record the models listed, the model used, and the results in the pull request, including any request that failed with an unexpected error.
+
 ## Testing the Ollama Adapter
 
 The automated tests of the Ollama adapter ([ADR-0026](DECISIONS.md#adr-0026-ollama-adapter-and-listed-models)) use a local server with responses in the form of Ollama's API and need no Ollama installation. Check a real installation by hand after changes to `src-tauri/crates/text2create-providers/src/ollama.rs` or the AI settings. Requests to Ollama cost nothing, but a model download takes several gigabytes, and a model needs memory while it runs.
@@ -151,9 +168,9 @@ The automated tests of requirement extraction and clarification ([ADR-0024](DECI
 
 ## Testing the Project Composer
 
-The component tests of the composer (#22) replace the Rust core with a mock. After changes to the composer, extraction, or clarification, test it end to end with a real provider. Each step sends one request, which OpenAI bills; requests to Ollama cost nothing.
+The component tests of the composer (#22) replace the Rust core with a mock. After changes to the composer, extraction, or clarification, test it end to end with a real provider. Each step sends one request, which OpenAI or Google bills; requests to Ollama cost nothing.
 
-1. Save an OpenAI API key and choose a model in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)), or choose a model of Ollama (see [Testing the Ollama Adapter](#testing-the-ollama-adapter)).
+1. Save an OpenAI API key and choose a model in **AI settings** (see [Testing the OpenAI Adapter](#testing-the-openai-adapter)), save a Gemini API key and choose a listed model (see [Testing the Gemini Adapter](#testing-the-gemini-adapter)), or choose a model of Ollama (see [Testing the Ollama Adapter](#testing-the-ollama-adapter)).
 2. Create a project, describe an ESP32 or Arduino project in a sentence or two under **Describe your project**, and select **Find requirements**. The composer shows the progress, then how many proposed requirements were added, and the questions; the requirements list shows the new requirements, with technical details hidden.
 3. Answer one question, use the suggestion for another, skip a third, and select **Send answers**. The requirements change, and the origin in their technical details names the question and the answer. Answer any further questions, or select **Use the suggestions and finish**.
 4. Start another description and select **Cancel** while it is waiting: the composer says that nothing was changed, and the requirements are unchanged.

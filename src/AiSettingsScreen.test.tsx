@@ -403,3 +403,61 @@ describe("AI settings for Ollama", () => {
     expect(screen.getByRole("button", { name: "Refresh models" })).toBeTruthy();
   });
 });
+
+function geminiSettings(keyStored: boolean, models: ModelInfo[] = []): AiSettings {
+  return {
+    providers: [
+      settings(false).providers[0],
+      {
+        id: "gemini",
+        name: "Gemini",
+        needs_key: true,
+        key_stored: keyStored,
+        lists_models: true,
+        models,
+      },
+    ],
+    selected: null,
+  };
+}
+
+describe("AI settings for Gemini", () => {
+  it("needs a key and lists the models that the key can use", async () => {
+    let current = geminiSettings(false);
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => current,
+      save_provider_key: () => {
+        current = geminiSettings(true);
+        return current;
+      },
+      refresh_provider_models: () => {
+        current = geminiSettings(true, [
+          model("gemini-test-flash", { context_tokens: 1114112, max_output_tokens: 65536 }),
+        ]);
+        return current;
+      },
+    });
+    await openSettings();
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "gemini" } });
+    await screen.findByRole("heading", { level: 2, name: "Provider and API key" });
+    expect(screen.getByText(/Save an API key and refresh the list/)).toBeTruthy();
+
+    fireEvent.change(keyInput(), { target: { value: KEY } });
+    fireEvent.click(screen.getByRole("button", { name: "Save key" }));
+    await screen.findByText("The Gemini API key was saved in the Keychain.");
+    expect(keyInput().value).toBe("");
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+    await screen.findByText("Gemini has 1 model.");
+    // The key is sent once, to the Keychain, and not with the listing.
+    expect(calls.filter((c) => c.cmd === "refresh_provider_models")).toEqual([
+      { cmd: "refresh_provider_models", args: { provider: "gemini" } },
+    ]);
+    expect(calls.filter((c) => JSON.stringify(c.args ?? {}).includes(KEY))).toHaveLength(1);
+    const options = within(screen.getByLabelText<HTMLSelectElement>("Model"))
+      .getAllByRole("option")
+      .map((o) => o.textContent);
+    expect(options).toEqual(["Choose a model", "gemini-test-flash"]);
+  });
+});
