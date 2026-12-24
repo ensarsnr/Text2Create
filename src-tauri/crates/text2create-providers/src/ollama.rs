@@ -185,8 +185,9 @@ impl Ollama {
         else {
             return Ok(None);
         };
-        // Versions of Ollama without `capabilities` only serve chat models
-        // in the list, apart from embedding models, which they cannot tell.
+        // Older versions of Ollama do not report capabilities. Their models
+        // are taken to be chat models, so an embedding model is listed there
+        // and fails when it is used.
         let capabilities = show
             .capabilities
             .unwrap_or_else(|| vec!["completion".to_owned()]);
