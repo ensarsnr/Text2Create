@@ -375,8 +375,9 @@ function ModelPanel({
       <h2 id="model-title">Model choice</h2>
       {provider.models.length === 0 && provider.lists_models && (
         <p className="muted">
-          No models of {provider.name} are listed. Start {provider.name}, install a model, and
-          refresh the list.
+          {provider.needs_key
+            ? `No models of ${provider.name} are listed. Save an API key and refresh the list to see the models it can use.`
+            : `No models of ${provider.name} are listed. Start ${provider.name}, install a model, and refresh the list.`}
         </p>
       )}
       {provider.models.length === 0 && !provider.lists_models && (

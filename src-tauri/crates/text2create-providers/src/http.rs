@@ -106,11 +106,21 @@ fn is_local(url: &Url) -> bool {
 /// that built it is overwritten. The header's own copy is freed, but not
 /// overwritten, when the adapter is dropped.
 pub(crate) fn bearer(api_key: &[u8]) -> Result<HeaderValue, ProviderError> {
+    secret_header(b"Bearer ", api_key)
+}
+
+/// A header whose value is only the API key, such as Gemini's
+/// `x-goog-api-key`, handled like [`bearer`].
+pub(crate) fn api_key_header(api_key: &[u8]) -> Result<HeaderValue, ProviderError> {
+    secret_header(b"", api_key)
+}
+
+fn secret_header(prefix: &[u8], api_key: &[u8]) -> Result<HeaderValue, ProviderError> {
     if api_key.is_empty() || !api_key.iter().all(u8::is_ascii_graphic) {
         return Err(ProviderError::Authentication);
     }
-    let mut value = Vec::with_capacity(7 + api_key.len());
-    value.extend_from_slice(b"Bearer ");
+    let mut value = Vec::with_capacity(prefix.len() + api_key.len());
+    value.extend_from_slice(prefix);
     value.extend_from_slice(api_key);
     let header = HeaderValue::from_bytes(&value);
     value.fill(0);
@@ -215,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bearer_header_is_sensitive_and_refuses_invalid_keys() {
+    fn key_headers_are_sensitive_and_refuse_invalid_keys() {
         let header = bearer(b"sk-test-123").unwrap();
         assert!(header.is_sensitive());
         assert_eq!(header.as_bytes(), b"Bearer sk-test-123");
@@ -223,6 +233,14 @@ mod tests {
         for key in [&b""[..], b"sk test", b"sk-\n", "sk-\u{e9}".as_bytes()] {
             assert_eq!(bearer(key).unwrap_err(), ProviderError::Authentication);
         }
+        let header = api_key_header(b"AIza-test-123").unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.as_bytes(), b"AIza-test-123");
+        assert!(!format!("{header:?}").contains("AIza"));
+        assert_eq!(
+            api_key_header(b"AIza test").unwrap_err(),
+            ProviderError::Authentication
+        );
     }
 
     #[test]

@@ -49,6 +49,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0024](#adr-0024-requirement-extraction-and-the-understand-crate) | Requirement extraction and the Understand crate | Accepted (provisional) |
 | [ADR-0025](#adr-0025-clarification-questions) | Clarification questions | Accepted (provisional) |
 | [ADR-0026](#adr-0026-ollama-adapter-and-listed-models) | Ollama adapter and listed models | Accepted (provisional) |
+| [ADR-0027](#adr-0027-gemini-adapter) | Gemini adapter | Accepted (provisional) |
 
 ---
 
@@ -523,6 +524,8 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 **Update (#19):** the Ollama adapter needed one change to the service, because its models are the ones the user installed and cannot be registered in advance: a provider can be registered with a function that lists its models instead of a fixed list, and its adapter is created with the descriptor of the requested model. The request commands did not change; the settings gained one command to list models. See [ADR-0026](#adr-0026-ollama-adapter-and-listed-models).
 
+**Update (#83):** the function that lists a provider's models receives the API key like the adapter, so that Gemini, a cloud provider whose models change often, can list the models of the user's key. See [ADR-0027](#adr-0027-gemini-adapter).
+
 **Consequences:**
 
 - No new dependencies: the channel is part of Tauri, and the application's tests use the fake provider of `text2create-ai`.
@@ -634,6 +637,38 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - Requests to local models cost nothing per request, but use the Mac's memory and processor; a 16,384-token context needs several gigabytes of memory for a mid-sized model.
 - Model quality varies widely. The documentation names models to try without promising results.
 - No new packages.
+
+## ADR-0027: Gemini adapter
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-24
+
+**Context:** ADR-0007 includes Google Gemini among the cloud providers, and users want to use their own Gemini API key ([#83](https://github.com/ensarsnr/Text2Create/issues/83)). The key must stay in the Rust core and the Keychain (ADR-0021), and CI must not need the internet or a real key. Gemini's model names change often and older models are shut down within months, and Google's documentation did not settle every detail of the API when the adapter was written: which models are current, the exact form of error bodies, and which finish reasons occur in practice.
+
+**Decision:**
+
+- **A `gemini` adapter** in `text2create-providers`, on the shared HTTP client (ADR-0022), without new dependencies. It calls `POST /v1beta/models/<model>:streamGenerateContent?alt=sse` and reads its server-sent events: each event is a partial response whose candidate carries text parts, and the last one has a finish reason and token counts. The response is complete when the server ends the stream after a finish reason; a stream that ends without one is incomplete. Dropping the stream drops the connection.
+- **The key only in a header.** The key is sent in the sensitive `x-goog-api-key` header, never as the `key` query parameter that Google's examples use, so that it cannot appear in a URL, a log, or an error. It is read from the Keychain for each use, as for OpenAI.
+- **Listed models.** Gemini is a listed provider (ADR-0026) that needs a key: the function that lists its models now receives the key like the adapter and the connection check (`ProviderRegistration::list_models` refuses without one). **Refresh models** calls `GET /v1beta/models` (at most five pages) and keeps the models named `gemini-…` that support `generateContent` and are not image, speech, embedding, live, robotics, or computer-use models, at most 200. The context of a model is its input and output limits together, and its output limit is Google's `outputTokenLimit`. The chosen model's descriptor is saved with the choice, as for Ollama.
+- **Requests.** Messages become `contents` with the roles `user` and `model`, and the system prompt becomes `systemInstruction`. `generationConfig` sets `maxOutputTokens` and, for structured output, `responseMimeType: application/json` with the schema in `responseJsonSchema`. The answer is validated as for any provider (ADR-0020). Thinking is left at the model's default; its tokens count toward the output, and thought parts are not output.
+- **Finish reasons.** `STOP` completes, `MAX_TOKENS` reaches the output limit, safety, recitation, blocklist, prohibited content, and personal data reasons are refusals, and a blocked prompt (`promptFeedback.blockReason`) is refused. Any other reason, including future ones, fails with "the model did not finish its answer".
+- **Errors.** Gemini's messages are never passed on (ADR-0022). Only the HTTP status, the error's status or code in words (such as `invalid_argument`), the reasons of its details (`API_KEY_INVALID`), and a retry delay (`RetryInfo`) are read, in either of the documented body forms. `401`, `403`, and an invalid key are authentication errors; `429` is a rate limit, without a delay if a quota is exhausted; `404` is an unknown model; `FAILED_PRECONDITION` says that the API is not available for the key or region; other client errors are rejected requests and server errors say that Gemini had an error or is overloaded.
+- **Connection test.** `GET /v1beta/models/<model>`, which generates nothing. Model identifiers must be lowercase letters, digits, `.`, `_`, and `-`, because they are part of the URL.
+
+**Alternatives considered:**
+
+- A fixed list of models, as for OpenAI. It needs no change to the registry, but the model names could not be confirmed and would go out of date quickly.
+- Gemini's OpenAI-compatible endpoint with the OpenAI adapter, which uses the Chat Completions API that the OpenAI adapter does not speak, and still needs its own model list.
+- The `key` query parameter, which puts the key into every URL.
+- Vertex AI, which needs Google Cloud credentials instead of an API key.
+
+**Validation required:** the manual test with a real Gemini API key ([DEVELOPMENT.md](DEVELOPMENT.md#testing-the-gemini-adapter)) shows that the models are listed, the connection test passes, a structured request returns validated output, an invalid key is reported, and cancellation stops a response. The automated tests use a local server with responses in the form of the documented API. The header for the key, `responseJsonSchema`, the error bodies, and the finish reasons have not been checked against the real API yet. Thinking models may stay silent for a while before their first text; if that exceeds the idle limit of 120 seconds (ADR-0020), the limit or the thinking level needs to change.
+
+**Consequences:**
+
+- Requests are billed by Google, or limited by the free tier of the key.
+- The settings lists and the requests reach `generativelanguage.googleapis.com` only when the user lists models, tests the connection, or sends a request.
+- No new packages and no new commands or permissions.
 
 ---
 
