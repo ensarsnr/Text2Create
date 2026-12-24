@@ -245,11 +245,18 @@ export interface ModelInfo {
   streaming: boolean;
 }
 
-/** A provider. The view says whether a key is stored, never the key. */
+/**
+ * A provider. The view says whether a key is stored, never the key. A
+ * provider that needs no key, such as Ollama, runs its models on this Mac,
+ * and a provider that lists its models has those the user installed, which
+ * `refreshProviderModels` lists.
+ */
 export interface ProviderInfo {
   id: string;
   name: string;
+  needs_key: boolean;
   key_stored: boolean;
+  lists_models: boolean;
   models: ModelInfo[];
 }
 
@@ -295,6 +302,14 @@ export interface ConnectionTest {
  */
 export function testProviderConnection(provider: string): Promise<ConnectionTest> {
   return invoke<ConnectionTest>("test_provider_connection", { provider });
+}
+
+/**
+ * Lists the models that a provider offers now, such as the models installed in
+ * Ollama, and returns the settings with them.
+ */
+export function refreshProviderModels(provider: string): Promise<AiSettings> {
+  return invoke<AiSettings>("refresh_provider_models", { provider });
 }
 
 // AI requests (ADR-0023). The core answers with the model chosen in the AI

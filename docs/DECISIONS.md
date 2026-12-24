@@ -48,6 +48,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0023](#adr-0023-ai-application-service-and-ai-request-commands) | AI application service and AI request commands | Accepted (provisional) |
 | [ADR-0024](#adr-0024-requirement-extraction-and-the-understand-crate) | Requirement extraction and the Understand crate | Accepted (provisional) |
 | [ADR-0025](#adr-0025-clarification-questions) | Clarification questions | Accepted (provisional) |
+| [ADR-0026](#adr-0026-ollama-adapter-and-listed-models) | Ollama adapter and listed models | Accepted (provisional) |
 
 ---
 
@@ -413,6 +414,8 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 **Validation required:** the OpenAI (#18) and Ollama (#19) adapters implement the trait without changes to it, with streaming, structured output, and errors mapped as specified, and requests are aborted when their stream is dropped. If an adapter needs a change, this ADR is updated.
 
+**Update (#19):** the Ollama adapter implements the trait without changes to it (tested against a local server in the form of Ollama's API). Its model list is not static: the registry of ADR-0023 gained listed providers ([ADR-0026](#adr-0026-ollama-adapter-and-listed-models)), and the adapter reports the listed descriptors like any other.
+
 **Consequences:** Adds `futures-core` (one package without dependencies) and Tokio's `time` feature to the workspace; the application does not link the crate until the first adapter uses it. Every adapter must parse its provider's streaming format itself. Structured output is only available from models that declare it.
 
 ---
@@ -518,6 +521,8 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 **Validation required:** the OpenAI adapter (#18) is registered with its models, adapter, and connection check, and an AI request reaches it with the stored key (tested against a local test server, not yet against the real API). The Ollama adapter (#19) is registered without changes to the service or the commands, and the first AI feature (#20) uses the service.
 
+**Update (#19):** the Ollama adapter needed one change to the service, because its models are the ones the user installed and cannot be registered in advance: a provider can be registered with a function that lists its models instead of a fixed list, and its adapter is created with the descriptor of the requested model. The request commands did not change; the settings gained one command to list models. See [ADR-0026](#adr-0026-ollama-adapter-and-listed-models).
+
 **Consequences:**
 
 - No new dependencies: the channel is part of Tauri, and the application's tests use the fake provider of `text2create-ai`.
@@ -591,6 +596,43 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 - The main window may call `answer_questions`. Each round is one paid request; nothing is retried.
 - A clarification does not survive a restart of the application; the requirements it produced do.
+- No new packages.
+
+---
+
+## ADR-0026: Ollama adapter and listed models
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-24
+
+**Context:** ADR-0007 includes local models through Ollama, for users who need privacy or offline use. [#19](https://github.com/ensarsnr/Text2Create/issues/19) asks for an adapter with streaming and cancellation, a helpful message when Ollama is missing or stopped, capability descriptors that report when a local model is less reliable at structured output, and a connection only to a local endpoint by default. Unlike a cloud API, Ollama has no fixed list of models: the user installs them. The registry of ADR-0023 registers each provider with a fixed list of model descriptors, and adapters check requests against their own descriptors (ADR-0020).
+
+**Decision:**
+
+- **An `ollama` adapter** in `text2create-providers`, on the shared HTTP client (ADR-0022), without new dependencies. It speaks Ollama's native API: `POST /api/chat` with `stream: true`, whose answer is newline-delimited JSON (`message.content` pieces, and a last line with `done: true`, `done_reason`, and token counts). It sends no key. Dropping the stream drops the connection, which stops the response.
+- **Only this computer.** The default endpoint is `http://127.0.0.1:11434` (not `localhost`, which may resolve to an IPv6 address Ollama does not listen on), and the adapter refuses any endpoint that is not plain HTTP on this computer. The endpoint cannot be changed in the application yet. A refused connection reports that Ollama is not running at that address and how to start it.
+- **Listed models.** A provider can be registered with a function that lists its models instead of a fixed list (`ProviderRegistration::listed`). It has no models until the user selects **Refresh models**; the application then calls `GET /api/tags` and `POST /api/show` for each model (at most 200), and stores the descriptors in the registry, replacing the previous ones. Descriptors from outside are checked (identifier length and characters, output limit within the context, no repeats, at most 500). Models whose capabilities lack `completion` (embedding models) are left out. A listed provider's adapter is created with the descriptor of the requested model, so its own capability check works as for other providers.
+- **Descriptors.** The context is the model's `<architecture>.context_length`, or 4,096 tokens if its description has none, limited to 16,384 tokens, and each request sets `num_ctx` to it: without it, Ollama uses its own default context and silently drops the start of longer prompts, and Ollama reserves memory for the whole context. The output limit is half the context, at most 8,192 tokens. Tool calling follows the `tools` capability.
+- **Structured output.** Ollama constrains the output to a JSON schema given in `format`, so its models are described as schema-constrained, and structured features can use them. That constrains the form of the answer, not its quality: local models are often less reliable, and the settings screen says so. Every answer is validated as for any provider (ADR-0020, ADR-0024), and an unusable answer changes nothing; nothing is retried automatically (ADR-0023).
+- **The chosen model survives a restart.** When the user chooses a model of a listed provider, its descriptor is saved with the choice in `ai-settings.json` (it is not a secret). At startup, it becomes the provider's only model until the models are listed again, so requests work without listing first. Listing again updates the saved descriptor, or, if the model is gone, the model is no longer chosen.
+- **Errors.** Ollama's error messages are not passed on (ADR-0022): a `404` for a chat request means the model is not installed; other client errors are rejected requests; server errors usually mean that the model could not be loaded, for example for lack of memory; an `error` line ends the response. A server that answers but not like Ollama is reported as such.
+- **Settings.** The settings view says whether a provider needs a key and whether it lists its models. A provider without a key shows no key field and refuses to save one. The connection test reads the chosen model's description (`POST /api/show`), which loads and generates nothing. The new command `refresh_provider_models` lists the models without holding the settings lock while Ollama answers.
+
+**Alternatives considered:**
+
+- A fixed list of recommended models, which needs no change to the registry but refuses every other installed model and goes out of date.
+- Ollama's OpenAI-compatible endpoint (`/v1`) with the OpenAI adapter, which uses the Responses or Chat Completions API that Ollama implements only in part, and does not describe installed models.
+- Listing models automatically when the application starts or the settings open, which contacts Ollama without the user asking and slows the settings when it is stopped.
+- Setting `num_ctx` to the size of each prompt, which makes Ollama reload the model whenever the size changes.
+- Letting the user set the endpoint, which is not needed for the default installation; it can be added later with the same local-only check.
+
+**Validation required:** the manual test with a local Ollama installation ([DEVELOPMENT.md](DEVELOPMENT.md#testing-the-ollama-adapter)) shows that models are listed, a structured request returns validated output or a clear failure, a stopped Ollama gives the actionable error, and cancellation stops a response. The automated tests use a local server with responses in the form of Ollama's documented API; details that the API reference does not document (the error line, the `404` for a missing model, `done_reason: "length"`, and `<architecture>.context_length`) follow Ollama's behavior as known and are handled defensively, but have not been checked against a real installation yet.
+
+**Consequences:**
+
+- The main window may call `refresh_provider_models`. It only contacts the local Ollama.
+- Requests to local models cost nothing per request, but use the Mac's memory and processor; a 16,384-token context needs several gigabytes of memory for a mid-sized model.
+- Model quality varies widely. The documentation names models to try without promising results.
 - No new packages.
 
 ---

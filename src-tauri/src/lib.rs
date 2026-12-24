@@ -73,6 +73,7 @@ pub fn run() {
             ai_settings::remove_provider_key,
             ai_settings::select_model,
             ai_settings::test_provider_connection,
+            ai_settings::refresh_provider_models,
             ai_requests::run_ai_request,
             ai_requests::cancel_ai_request,
             understand::extract_requirements,

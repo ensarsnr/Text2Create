@@ -9,7 +9,7 @@ use std::time::Duration;
 use text2create_ai::fake::{FakeProvider, Step};
 use text2create_ai::service::{
     AiError, AiRequest, AiResponse, DEFAULT_OUTPUT_TOKENS, DuplicateProvider, ErrorKind,
-    KeyRequirement, MAX_MESSAGES, MAX_REQUEST_BYTES, ProviderRegistration, Registry,
+    KeyRequirement, MAX_MESSAGES, MAX_MODELS, MAX_REQUEST_BYTES, ProviderRegistration, Registry,
 };
 use text2create_ai::{
     Cancellation, Capability, FinishReason, JsonOutput, Limits, Message, ModelDescriptor,
@@ -871,4 +871,132 @@ fn connection_checks_get_the_key_and_a_known_model() {
     let cloud = registry.provider("cloud").unwrap();
     assert!(!cloud.can_check_connection());
     assert!(cloud.check_connection("cloud-plain", Some(KEY)).is_none());
+}
+
+#[test]
+fn listed_providers_get_their_models_when_they_are_listed() {
+    let connected: Arc<Mutex<Vec<ModelDescriptor>>> = Arc::default();
+    let listings = Arc::new(Mutex::new(0));
+    let (recorded, counted) = (Arc::clone(&connected), Arc::clone(&listings));
+    let registration = ProviderRegistration::listed(
+        "server",
+        "Server",
+        KeyRequirement::None,
+        move || {
+            *counted.lock().unwrap() += 1;
+            Ok(Box::pin(async {
+                Ok(vec![
+                    model("small", StructuredOutput::JsonSchema, 2_000),
+                    model("large", StructuredOutput::JsonSchema, 8_000),
+                ])
+            }))
+        },
+        move |key, model| {
+            assert!(key.is_none());
+            recorded.lock().unwrap().push(model.clone());
+            // The adapter of a listed provider learns the model from here.
+            let fake = FakeProvider::new(vec![model.clone()]);
+            fake.push([
+                Step::Event(StreamEvent::TextDelta("Hi".to_owned())),
+                finished(FinishReason::Completed),
+            ]);
+            Ok(Box::new(fake))
+        },
+    );
+    assert!(registration.lists_models());
+    assert!(registration.models().is_empty());
+    assert!(format!("{registration:?}").contains("lists_models: true"));
+    let mut registry = Registry::new();
+    registry.register(registration).unwrap();
+
+    // Without listed models, nothing can be requested.
+    let error = registry
+        .prepare("server", "small", text_request())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownModel);
+
+    // Preparing a listing sends nothing; the caller stores the result.
+    let listing = registry
+        .provider("server")
+        .unwrap()
+        .list_models()
+        .unwrap()
+        .unwrap();
+    assert_eq!(*listings.lock().unwrap(), 1);
+    let models = block_on(listing).unwrap();
+    let kept = registry.set_models("server", models).unwrap();
+    assert_eq!(kept.len(), 2);
+
+    let response = registry
+        .prepare("server", "large", text_request())
+        .and_then(|prepared| prepared.connect(Some(KEY)))
+        .map(|connected| block_on(connected.run(LIMITS, &Cancellation::new(), |_| {})))
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.text, "Hi");
+    assert_eq!(connected.lock().unwrap()[0].id, "large");
+    assert_eq!(connected.lock().unwrap()[0].max_output_tokens, 8_000);
+
+    // Models are replaced, not merged: a model that is gone cannot be used.
+    registry
+        .set_models(
+            "server",
+            vec![model("small", StructuredOutput::JsonSchema, 2_000)],
+        )
+        .unwrap();
+    let error = registry
+        .prepare("server", "large", text_request())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnknownModel);
+}
+
+#[test]
+fn listed_models_are_checked_before_they_are_stored() {
+    let mut registry = Registry::new();
+    registry
+        .register(ProviderRegistration::listed(
+            "server",
+            "Server",
+            KeyRequirement::None,
+            || Ok(Box::pin(async { Ok(Vec::new()) })),
+            |_, _| Err(ProviderError::Authentication),
+        ))
+        .unwrap();
+    let mut zero_output = model("zero-output", StructuredOutput::JsonSchema, 0);
+    zero_output.max_output_tokens = 0;
+    let mut too_large = model("too-large", StructuredOutput::JsonSchema, 8_000);
+    too_large.context_tokens = 4_000;
+    let kept = registry
+        .set_models(
+            "server",
+            vec![
+                model("valid", StructuredOutput::JsonSchema, 2_000),
+                model("", StructuredOutput::JsonSchema, 2_000),
+                model("line\nbreak", StructuredOutput::JsonSchema, 2_000),
+                model(&"x".repeat(201), StructuredOutput::JsonSchema, 2_000),
+                zero_output,
+                too_large,
+                model("valid", StructuredOutput::None, 1_000),
+            ],
+        )
+        .unwrap();
+    let ids: Vec<&str> = kept.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["valid"]);
+    assert_eq!(kept[0].structured_output, StructuredOutput::JsonSchema);
+
+    let many = (0..MAX_MODELS + 5)
+        .map(|i| model(&format!("model-{i}"), StructuredOutput::JsonSchema, 2_000))
+        .collect();
+    assert_eq!(
+        registry.set_models("server", many).unwrap().len(),
+        MAX_MODELS
+    );
+
+    // Providers with fixed models, and unknown providers, are not changed.
+    let Setup { mut registry, .. } = setup();
+    assert!(registry.set_models("cloud", Vec::new()).is_none());
+    assert!(registry.set_models("missing", Vec::new()).is_none());
+    assert_eq!(registry.provider("cloud").unwrap().models().len(), 2);
+    assert!(!registry.provider("cloud").unwrap().lists_models());
+    assert!(registry.provider("cloud").unwrap().list_models().is_none());
 }

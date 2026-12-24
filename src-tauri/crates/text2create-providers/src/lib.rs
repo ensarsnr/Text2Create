@@ -2,8 +2,13 @@
 //!
 //! Each adapter implements [`text2create_ai::Provider`] for one provider's
 //! HTTP API. All of them use one HTTP client (`reqwest` over rustls), which
-//! only speaks HTTPS, follows no redirects, and is limited in time and size;
-//! this crate has no Tauri dependency.
+//! only speaks HTTPS (plain HTTP only to this computer), follows no
+//! redirects, and is limited in time and size; this crate has no Tauri
+//! dependency.
+//!
+//! The Ollama adapter talks to a server on this computer over plain HTTP and
+//! needs no key; its models are those the user has installed, listed when
+//! the application asks for them.
 //!
 //! Adapters receive an API key when they are created and keep it only in a
 //! sensitive request header. They never put it into errors, events, or
@@ -14,6 +19,7 @@
 //! without a network connection or API key.
 
 mod http;
+pub mod ollama;
 pub mod openai;
 mod sse;
 
