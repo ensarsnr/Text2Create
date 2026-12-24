@@ -50,6 +50,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0025](#adr-0025-clarification-questions) | Clarification questions | Accepted (provisional) |
 | [ADR-0026](#adr-0026-ollama-adapter-and-listed-models) | Ollama adapter and listed models | Accepted (provisional) |
 | [ADR-0027](#adr-0027-gemini-adapter) | Gemini adapter | Accepted (provisional) |
+| [ADR-0028](#adr-0028-typed-tool-declarations-and-the-tool-registry) | Typed tool declarations and the tool registry | Accepted (provisional) |
 
 ---
 
@@ -669,6 +670,38 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - Requests are billed by Google, or limited by the free tier of the key.
 - The settings lists and the requests reach `generativelanguage.googleapis.com` only when the user lists models, tests the connection, or sends a request.
 - No new packages and no new commands or permissions.
+
+## ADR-0028: Typed tool declarations and the tool registry
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-24
+
+**Context:** Text2Create will run engineering programs (Arduino CLI, ESP-IDF, KiCad, ngspice) on the user's computer, from plans that a model proposes and the user approves. Model output can be wrong or manipulated (ADR-0011), so programs must not be reachable through free-form shell commands: [#23](https://github.com/ensarsnr/Text2Create/issues/23) asks for typed, declared tools whose parameters are validated before anything runs, whose permissions and impact are declared and exposed, and for plans that name an unregistered tool to fail validation. ADR-0011 left the classification of operations to Milestone 4. The execution broker and approvals (#26), and execution logs, time limits, and cancellation (#27), are separate issues. The Project IR already names a task's work with a registered action kind (`embedded.arduino_cli.compile`), but a task has no parameters yet.
+
+**Decision:**
+
+- **A `text2create-tools` crate** without a Tauri dependency (checked in CI) and without new packages. It depends on `text2create-ir` for kinds, project paths, and plans.
+- **A tool is identified by the action kind it performs** and a declaration version (from 1, increased when the parameters, outputs, permissions, or impact change). The registry holds tools by both, returns a version or the latest one, and lists every declaration. A version is not stored in plans yet; tasks use the latest version until plans pin one (#24).
+- **Explicit declarations.** A tool's descriptor has a title and summary for the user, typed parameters, outputs, permissions, and an impact. Parameters are text (with a character limit, without control characters other than tab and line feed), a choice of texts, a whole number in a range, a boolean, a project path, or a list of one of these. Outputs are artifacts of a kind, diagnostics, or a value. Permissions list the project files a tool may read and write (the whole project, a directory, or a file; paths outside the project cannot be declared), the programs it may run (by name, never a path), the network hosts it may reach, and the hardware it may use (serial port, USB device). Declarations are compiled into the application; nothing is loaded from elsewhere. The registry refuses an inconsistent declaration (invalid names, repeated parameters, empty choices, an empty range, a list of lists, invalid program or host names).
+- **Impact.** `ReadOnly` (only reads project files), `ProjectChange` (creates or changes files inside the project, which the history can restore), and `Consequential` (effects outside the project, such as network or hardware). A declaration may not state a lower impact than its permissions imply: network or hardware access is consequential, and writing files is a project change. The broker (#26) decides from the impact which runs need approval; the architecture's proposal that read-only runs inside the project may run without it stays to be confirmed there.
+- **Validation before anything runs.** Parameters are a JSON object; every problem is reported with a JSON Pointer to the value (`/defines/2: longer than 20 characters`), including unknown and missing parameters, wrong types, choices, ranges, and invalid project paths. Parameters from outside the application must be parsed with the Project IR's strict parser first, which refuses repeated keys. The parameters' JSON Schema is generated from the declaration, for models that propose parameters (#24).
+- **Tools prepare runs; they do not run anything.** A tool turns validated parameters into an invocation: one declared program, an argument list (texts, and project files kept as paths for the broker to resolve inside the project directory), and the files, hosts, and hardware the run uses. A tool may refuse parameters that are valid one by one but not together. The registry refuses an invocation beyond the declaration (an undeclared program, file, host, or hardware; a path argument that is neither read nor written; a NUL character; more than 1,024 arguments), as an error in the tool. There is no generic tool that runs any command, and no argument is ever given to a shell.
+- **Plan checks.** `Registry::check_plan` reports every active task of a plan whose action has no registered tool. Skipped and cancelled tasks do not run and are not checked.
+- **A fake tool** (`fake` feature) with a given declaration and a function that prepares its runs, for tests.
+
+**Alternatives considered:**
+
+- JSON Schema as the parameter declaration, with a general validator package. It allows more than tools need, makes declarations harder to review, and adds a dependency; the typed parameters produce a JSON Schema for models instead.
+- Parameters as Rust types decoded with serde. Errors would be less precise, and the declaration could not be shown or given to models without a second description.
+- A trait method that runs the program itself. Each tool would then spawn processes on its own, and the broker could not show or check the exact run before approval.
+- MCP, Wasmtime, or a plugin framework, which #23 excludes without a separate research issue.
+
+**Consequences:**
+
+- Every engineering tool (#33, #35) is a small adapter with a reviewed declaration; adding a capability changes the declaration and its version.
+- The broker (#26) receives prepared runs that already match their declarations, and still has to resolve programs, confine paths to the project directory on disk, ask for approval, run, and record the run.
+- Plan tasks need parameters before tools can run from plans; that is part of plan generation (#24) and changes the Project IR.
+- The application does not use the registry yet; no tools are registered.
 
 ---
 

@@ -12,7 +12,7 @@ rust-version = "1.92"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [workspace]
-members = ["crates/text2create-ai", "crates/text2create-ir", "crates/text2create-providers", "crates/text2create-store", "crates/text2create-understand"]
+members = ["crates/text2create-ai", "crates/text2create-ir", "crates/text2create-providers", "crates/text2create-store", "crates/text2create-tools", "crates/text2create-understand"]
 
 [lib]
 name = "text2create_lib"
