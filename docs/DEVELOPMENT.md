@@ -18,7 +18,7 @@ The repository contains a minimal desktop application skeleton: a Tauri 2 shell,
 │   ├── capabilities/     Permissions granted to the frontend
 │   ├── crates/
 │   │   ├── text2create-ai/     Provider-neutral AI interface and service (no Tauri dependency)
-│   │   ├── text2create-domains/  Engineering domains of the Project IR, such as electronics, with reviewed board data (no Tauri dependency)
+│   │   ├── text2create-domains/  Engineering domains of the Project IR (electronics, embedded), with reviewed board data (no Tauri dependency)
 │   │   ├── text2create-ir/     Project IR v1 library (no Tauri dependency)
 │   │   ├── text2create-providers/  AI provider adapters over HTTP (no Tauri dependency)
 │   │   ├── text2create-store/  SQLite project persistence (no Tauri dependency)

@@ -160,6 +160,24 @@ pub enum PinFunction {
 }
 
 impl PinFunction {
+    /// The function in words, such as `digital input`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerIn => "power input",
+            Self::Ground => "ground",
+            Self::DigitalIn => "digital input",
+            Self::DigitalOut => "digital output",
+            Self::Bidirectional => "bidirectional",
+            Self::AnalogIn => "analog input",
+            Self::AnalogOut => "analog output",
+            Self::PwmIn => "PWM input",
+            Self::I2cSda => "I2C data",
+            Self::I2cScl => "I2C clock",
+            Self::UartRx => "serial input",
+            Self::UartTx => "serial output",
+        }
+    }
+
     /// Whether the pin is a signal, not power or ground.
     pub fn is_signal(self) -> bool {
         !matches!(self, Self::PowerIn | Self::Ground)

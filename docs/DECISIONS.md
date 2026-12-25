@@ -52,6 +52,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0027](#adr-0027-gemini-adapter) | Gemini adapter | Accepted (provisional) |
 | [ADR-0028](#adr-0028-typed-tool-declarations-and-the-tool-registry) | Typed tool declarations and the tool registry | Accepted (provisional) |
 | [ADR-0029](#adr-0029-electronics-domain-and-reviewed-board-definitions) | Electronics domain and reviewed board definitions | Accepted (provisional) |
+| [ADR-0030](#adr-0030-embedded-domain-firmware-builds-and-signal-mapping) | Embedded domain: firmware, builds, and signal mapping | Accepted (provisional) |
 
 ---
 
@@ -743,6 +744,45 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 - Projects can now declare the `electronics` domain and record a design that passes the rules. Nothing proposes such entities yet; extraction reports domains but does not declare them.
 - New boards are added as reviewed data with sources; new rules or fields change the domain version and need a migration (ADR-0016).
+- No new packages.
+
+## ADR-0030: Embedded domain: firmware, builds, and signal mapping
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-25
+
+**Context:** The first workflow builds firmware for the ESP32 DevKit V1 ([#44](https://github.com/ensarsnr/Text2Create/issues/44)). Firmware generation (#34), the Arduino CLI adapter (#33), and plan generation (#24) need the firmware project, its build settings, and the pins its signals use in the Project IR. The electronics domain (ADR-0029) owns boards, pins, and nets; the firmware side belongs to its own domain ([Project IR decision 7](PROJECT_IR.md#specification-decisions)). Where checks that span domains run was still open; firmware pin usage is one of them. Board identifiers and versions must cite official sources, like the board data.
+
+**Decision:**
+
+- **An `embedded` domain, version 1**, in the `text2create-domains` crate next to `electronics`, registered for every project.
+- **Two entity kinds:**
+  - `firmware`: `board` (an `electronics.board` entity, so board data is not duplicated), `framework` (`arduino` or `esp_idf`), `sources` (artifact IDs, sorted; empty until they exist), and `signals`, each a C identifier `name`, a board `pin`, and a `mode` (`digital_in`, `digital_out`, `analog_in`, `analog_out`, `pwm_out`, `i2c_sda`, `i2c_scl`, `uart_rx`, `uart_tx`), sorted by name, at most one per pin. The firmware is its own target: the chip and every pin come from the board's definition, so a separate target kind would only hold the board reference.
+  - `build`: `firmware` (an `embedded.firmware` entity) and `toolchain`, either `arduino_cli` with an `fqbn` (board options included) and a `platform_version`, or `esp_idf` with a `target` and a `version`. Versions are strings (`MAJOR.MINOR[.PATCH]`). A firmware may have several builds.
+- **Other kinds:** artifact kinds `sketch` (an Arduino `.ino` file) and `source`; action kinds `generate_firmware` and `compile_firmware`; check kind `compile`. Flashing (#39) is added with its own work.
+- **Project-wide rules**, over records that are not rejected:
+  - a firmware's board is an `electronics.board` that is not rejected, and its sources are sketches or source files, sketches only for the Arduino framework;
+  - each signal uses a GPIO of the board definition that can do what it needs: not an input-only pin for a signal the firmware drives, an ADC for an analog input, a DAC for an analog output;
+  - where the signal's pin is in a net, every component pin in the net is compatible with the signal (for example a component's digital or PWM input for a firmware PWM output, the same I2C line, crossed serial lines);
+  - a build's firmware exists and is not rejected; the framework and toolchain combination is supported (`arduino` with `arduino_cli`, `esp_idf` with `esp_idf`);
+  - an Arduino CLI FQBN follows `VENDOR:ARCHITECTURE:BOARD_ID[:MENU_ID=OPTION_ID[,...]]`, names the platform and board of the board definition, and only sets options the definition lists; an ESP-IDF build uses the definition's target.
+- **Cross-domain checks run in the domain that owns the reference.** The embedded codec reads electronics entities from the document in its `check_project`; the electronics domain does not know about firmware. Both are in one crate, so no interface is added.
+- **Board definitions say how firmware tools name the board.** `esp32_devkit_v1` gains a `firmware` section: Arduino platform `esp32:esp32`, board `esp32doit-devkit-v1`, and its options (`DebugLevel`, `EraseFlash`, `FlashFreq`, `UploadSpeed` with their values), checked against `boards.txt` and the Boards Manager index of the Arduino core for ESP32 4.0.0 (released 2026-11-19, based on ESP-IDF v6.1.1); and ESP-IDF target `esp32`, checked against the ESP-IDF v6.1.1 `idf.py` documentation. The FQBN grammar cites the Arduino CLI 1.6 platform specification. Whether the Arduino board `esp32doit-devkit-v1` is the physical board is left to #31.
+
+**Alternatives considered:**
+
+- Separate `target` and `signal` entity kinds: more records and references with nothing to hold beyond what the firmware has; signals of one firmware are decided together.
+- A version range or a list of supported platform versions: over-modeling before the Arduino CLI adapter (#33) runs a build; the fixture uses the cited 4.0.0.
+- Running cross-domain checks in the core or the validation framework (#28): the core has no domain knowledge, and #28 produces warnings for results, not rules for writes.
+- Arduino as an ESP-IDF component (`arduino` with `esp_idf`): not needed for the first workflow, and rejected as unsupported until it is.
+
+**Validation required:** none before #31 confirms the board; the first real compile (#33) checks the FQBN and platform version in practice.
+
+**Consequences:**
+
+- Projects can declare `embedded` and record the firmware and builds of the ESP32 example; nothing proposes them yet (#34).
+- Rejecting a board needs its firmware rejected first, as with its nets.
+- New boards add their firmware identifiers as reviewed data; new frameworks, toolchains, or fields change the domain version.
 - No new packages.
 
 ---
