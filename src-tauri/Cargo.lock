@@ -3682,6 +3682,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "text2create-ai",
+ "text2create-domains",
  "text2create-ir",
  "text2create-providers",
  "text2create-store",
@@ -3700,6 +3701,15 @@ dependencies = [
  "text2create-ai",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "text2create-domains"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "text2create-ir",
 ]
 
 [[package]]

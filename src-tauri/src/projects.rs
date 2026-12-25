@@ -272,8 +272,10 @@ fn plan_view(plan: &RollbackPlan) -> RollbackPlanView {
 }
 
 impl ProjectService {
+    /// A service for the projects under `root`, with the domains of this
+    /// build (ADR-0029).
     pub fn new(root: PathBuf) -> Self {
-        Self::with_registry(root, DomainRegistry::new())
+        Self::with_registry(root, text2create_domains::registry())
     }
 
     fn with_registry(root: PathBuf, registry: DomainRegistry) -> Self {

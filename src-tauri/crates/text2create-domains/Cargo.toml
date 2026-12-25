@@ -1,0 +1,16 @@
+[package]
+name = "text2create-domains"
+version = "0.1.0"
+description = "Engineering domains of the Project IR (electronics), for Text2Create"
+authors = ["The Text2Create Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/ensarsnr/Text2Create"
+publish = false
+edition = "2024"
+rust-version = "1.92"
+
+# This crate must not depend on Tauri (ADR-0029). CI verifies this.
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+text2create-ir = { path = "../text2create-ir" }

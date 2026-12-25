@@ -1,0 +1,95 @@
+{
+  "id": "esp32_devkit_v1",
+  "name": "ESP32 DevKit V1 (DOIT, 30 pins)",
+  "chip": "ESP32",
+  "io_voltage": "3.3",
+  "supplies": [
+    {
+      "pin": "3V3",
+      "voltage": "3.3",
+      "note": "The 3.3 V supply of the chip and the module. Espressif recommends a 3.3 V supply for the ESP32 (source esp32-hardware-design)."
+    },
+    {
+      "pin": "VIN",
+      "voltage": "5",
+      "note": "The 5 V input of the board's regulator, connected to USB power. Nominal value; not confirmed by an official source for this board."
+    }
+  ],
+  "grounds": ["GND"],
+  "other_pins": [
+    {
+      "pin": "EN",
+      "note": "Chip enable (CHIP_PU): pulling it low resets the chip (source esp32-devkitc)."
+    }
+  ],
+  "gpios": [
+    { "gpio": 36, "label": "VP", "input_only": true, "adc": "ADC1_CH0", "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 39, "label": "VN", "input_only": true, "adc": "ADC1_CH3", "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 34, "label": "D34", "input_only": true, "adc": "ADC1_CH6", "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 35, "label": "D35", "input_only": true, "adc": "ADC1_CH7", "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 32, "label": "D32", "input_only": false, "adc": "ADC1_CH4", "dac": false, "touch": 9, "strapping": false, "reserved": null },
+    { "gpio": 33, "label": "D33", "input_only": false, "adc": "ADC1_CH5", "dac": false, "touch": 8, "strapping": false, "reserved": null },
+    { "gpio": 25, "label": "D25", "input_only": false, "adc": "ADC2_CH8", "dac": true, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 26, "label": "D26", "input_only": false, "adc": "ADC2_CH9", "dac": true, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 27, "label": "D27", "input_only": false, "adc": "ADC2_CH7", "dac": false, "touch": 7, "strapping": false, "reserved": null },
+    { "gpio": 14, "label": "D14", "input_only": false, "adc": "ADC2_CH6", "dac": false, "touch": 6, "strapping": false, "reserved": "JTAG (MTMS), usually used for inline debugging" },
+    { "gpio": 12, "label": "D12", "input_only": false, "adc": "ADC2_CH5", "dac": false, "touch": 5, "strapping": true, "reserved": "JTAG (MTDI), usually used for inline debugging" },
+    { "gpio": 13, "label": "D13", "input_only": false, "adc": "ADC2_CH4", "dac": false, "touch": 4, "strapping": false, "reserved": "JTAG (MTCK), usually used for inline debugging" },
+    { "gpio": 23, "label": "D23", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 22, "label": "D22", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 1, "label": "TX0", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": "UART0 TXD, used for flashing and the serial console" },
+    { "gpio": 3, "label": "RX0", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": "UART0 RXD, used for flashing and the serial console" },
+    { "gpio": 21, "label": "D21", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 19, "label": "D19", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 18, "label": "D18", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 5, "label": "D5", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": true, "reserved": null },
+    { "gpio": 17, "label": "TX2", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 16, "label": "RX2", "input_only": false, "adc": null, "dac": false, "touch": null, "strapping": false, "reserved": null },
+    { "gpio": 4, "label": "D4", "input_only": false, "adc": "ADC2_CH0", "dac": false, "touch": 0, "strapping": false, "reserved": null },
+    { "gpio": 2, "label": "D2", "input_only": false, "adc": "ADC2_CH2", "dac": false, "touch": 2, "strapping": true, "reserved": null },
+    { "gpio": 15, "label": "D15", "input_only": false, "adc": "ADC2_CH3", "dac": false, "touch": 3, "strapping": true, "reserved": "JTAG (MTDO), usually used for inline debugging" }
+  ],
+  "notes": [
+    "GPIO34 to GPIO39 can only be inputs and have no pull-up or pull-down resistors (source esp-idf-gpio).",
+    "ADC2 channels cannot be used while Wi-Fi is used (source esp-idf-gpio).",
+    "GPIO0, GPIO2, GPIO5, GPIO12 (MTDI), and GPIO15 (MTDO) are strapping pins, read at reset: GPIO12 driven high selects a 1.8 V flash voltage, and GPIO15 driven low silences the boot messages (sources esp32-hardware-design, esptool-boot-mode). GPIO0 is not on the headers of this board.",
+    "GPIO6 to GPIO11 connect to the module's SPI flash and are not on the headers of this board (sources esp-idf-gpio, esp32-devkitc).",
+    "GPIO16 and GPIO17 connect to the flash or PSRAM on some modules; they are free on boards with ESP32-WROOM and ESP32-SOLO-1 modules (sources esp-idf-gpio, esp32-devkitc)."
+  ],
+  "sources": [
+    {
+      "id": "esp-idf-gpio",
+      "title": "ESP-IDF Programming Guide v6.1.1, GPIO & RTC GPIO, section GPIO Summary (ESP32)",
+      "url": "https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/gpio.html",
+      "covers": "GPIO numbers, input-only pins, ADC1 and ADC2 channels, DAC pins, flash, UART0, and JTAG pins, ADC2 and Wi-Fi"
+    },
+    {
+      "id": "esp32-hardware-design",
+      "title": "ESP Hardware Design Guidelines (ESP32), Schematic Checklist: Power Supply, Strapping Pins, GPIO, Touch Sensor",
+      "url": "https://docs.espressif.com/projects/esp-hardware-design-guidelines/en/latest/esp32/schematic-checklist.html",
+      "covers": "Supply voltage ranges and the recommended 3.3 V supply, strapping pins and their default pulls, touch channels"
+    },
+    {
+      "id": "esptool-boot-mode",
+      "title": "esptool documentation (ESP32), Boot Mode Selection",
+      "url": "https://docs.espressif.com/projects/esptool/en/latest/esp32/advanced-topics/boot-mode-selection.html",
+      "covers": "Effects of GPIO0, GPIO2, MTDI (GPIO12), and MTDO (GPIO15) at reset"
+    },
+    {
+      "id": "esp-idf-touch",
+      "title": "ESP-IDF Programming Guide v6.1.1, Capacitive Touch Sensor, section Overview of Touch Sensor Channels (ESP32)",
+      "url": "https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/cap_touch_sens.html",
+      "covers": "Touch channels 0 to 9 and their GPIOs"
+    },
+    {
+      "id": "esp32-devkitc",
+      "title": "ESP32-DevKitC V4 User Guide, Header Block (Espressif's own board with the same chip)",
+      "url": "https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32/esp32-devkitc/user_guide.html",
+      "covers": "Pin functions as Espressif documents them on a board (EN, VP, VN, touch channels 8 and 9 on GPIO33 and GPIO32), flash pins, GPIO16 and GPIO17"
+    }
+  ],
+  "review": {
+    "verified": "The functions of every GPIO (input-only, ADC and DAC channels, touch channels, strapping, flash, UART0, and JTAG use) and the 3.3 V supply, against the Espressif sources above on 2026-12-25.",
+    "unverified": "Which GPIOs the DOIT board breaks out, their silkscreen labels, and the VIN voltage. DOIT publishes no pinout for this board that could be found; the header list follows the labels printed on the 30-pin board. Check it against the physical board before wiring."
+  }
+}
