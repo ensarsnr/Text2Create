@@ -13,4 +13,5 @@
 //! This crate has no Tauri dependency.
 
 pub mod clarification;
+pub mod planning;
 pub mod requirements;

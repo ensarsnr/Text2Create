@@ -11,6 +11,11 @@
 //! applies the resulting changes to the requirements, and returns further
 //! questions until the clarification is complete.
 //!
+//! `generate_plan` sends the confirmed requirements of the open project and
+//! the actions of the built-in tool registry to the chosen model, validates
+//! the answer, and adds the plan as a `draft` for the user to review
+//! (#24, ADR-0033), or reports why no plan can be made.
+//!
 //! The requests run like any AI request (ADR-0023): with its identifier a
 //! request can be cancelled with `cancel_ai_request`, and its events are
 //! sent on the channel. The project is checked before a request is sent, and
@@ -26,6 +31,7 @@ use tauri::ipc::Channel;
 use text2create_ai::Limits;
 use text2create_ai::service::{AiRequest, AiResponse, ErrorKind};
 use text2create_understand::clarification::{Question, Reply, Session};
+use text2create_understand::planning::{self, PlanInterpretation};
 use text2create_understand::requirements::{Domain, Interpretation, OUTPUT_TOKENS, Prompt};
 
 use crate::ai_requests::{AiEvent, AiFailure, RunningRequests, run_request};
@@ -111,6 +117,26 @@ pub struct ClarificationView {
     pub complete: bool,
     /// The project with the changed requirements.
     pub project: Box<ProjectView>,
+}
+
+/// The result of a plan generation.
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PlanGenerationView {
+    /// A draft plan was added to the project.
+    Planned {
+        /// The number of tasks of the plan.
+        tasks: usize,
+        /// Work the requirements need that no available action does yet.
+        limitations: Vec<String>,
+        /// The project with the new plan.
+        project: Box<ProjectView>,
+    },
+    /// No plan can be made with the available actions; nothing was added.
+    Infeasible {
+        reason: String,
+        limitations: Vec<String>,
+    },
 }
 
 fn domains(domains: &[Domain]) -> Vec<&'static str> {
@@ -315,6 +341,93 @@ pub async fn answer(
         complete: session.is_complete(),
         project: Box::new(view),
     })
+}
+
+/// Generates a plan for the confirmed requirements of the project
+/// `project`, which must be open, with the actions of the built-in tool
+/// registry, and adds it as a draft.
+pub async fn generate_plan_for(
+    settings: &AiSettingsState,
+    projects: &ProjectState,
+    running: &RunningRequests,
+    id: &str,
+    project: &str,
+    limits: Limits,
+    events: impl FnMut(AiEvent) -> bool,
+) -> Result<PlanGenerationView, AiFailure> {
+    let tools = text2create_tools::builtin::registry();
+    let document = {
+        let projects = lock(projects, "projects")?;
+        projects
+            .check_changeable(project)
+            .map_err(project_failure)?;
+        projects.current(project).map_err(project_failure)?.document
+    };
+    let prompt = planning::Prompt::new(&document, &tools).map_err(|e| {
+        AiFailure::new(
+            ErrorKind::InvalidRequest.as_str(),
+            format!("A plan cannot be made: {e}."),
+        )
+    })?;
+
+    let response = send(settings, running, id, prompt.request(), limits, events).await?;
+
+    let to_strings =
+        |items: Vec<text2create_ir::scalar::Text<300>>| items.into_iter().map(Into::into).collect();
+    match prompt
+        .interpret(&response.text, &tools)
+        .map_err(invalid_output)?
+    {
+        PlanInterpretation::Infeasible {
+            reason,
+            limitations,
+        } => Ok(PlanGenerationView::Infeasible {
+            reason: reason.into(),
+            limitations: to_strings(limitations),
+        }),
+        PlanInterpretation::Plan {
+            changes,
+            tasks,
+            limitations,
+        } => {
+            let source = prompt
+                .source(response.provider, &response.model, &response.text)
+                .map_err(invalid_output)?;
+            // The Project IR checks the plan again: dependencies without
+            // cycles, and requirements that are still confirmed.
+            let view = lock(projects, "projects")?
+                .apply_interpretation(project, &source, &changes)
+                .map_err(|e| project_failure(format!("The plan was not added: {e}")))?;
+            Ok(PlanGenerationView::Planned {
+                tasks,
+                limitations: to_strings(limitations),
+                project: Box::new(view),
+            })
+        }
+    }
+}
+
+/// Generates a draft plan for the confirmed requirements of the open project
+/// `project`. Returns the outcome, or an [`AiFailure`].
+#[tauri::command]
+pub async fn generate_plan(
+    settings: tauri::State<'_, AiSettingsState>,
+    projects: tauri::State<'_, ProjectState>,
+    running: tauri::State<'_, RunningRequests>,
+    id: String,
+    project: String,
+    events: Channel<AiEvent>,
+) -> Result<PlanGenerationView, AiFailure> {
+    generate_plan_for(
+        &settings,
+        &projects,
+        &running,
+        &id,
+        &project,
+        Limits::default(),
+        |event| events.send(event).is_ok(),
+    )
+    .await
 }
 
 /// Extracts requirements from the user's description of the open project
@@ -1179,5 +1292,139 @@ mod tests {
         for output in outputs {
             assert!(!output.contains("KNOWN-KEY"), "{output}");
         }
+    }
+
+    // ------------------------------------------------------------ planning
+
+    impl Setup {
+        fn generate_plan(&self) -> Result<PlanGenerationView, AiFailure> {
+            tauri::async_runtime::block_on(generate_plan_for(
+                &self.settings,
+                &self.projects,
+                &self.running,
+                "planning",
+                &self.project,
+                LIMITS,
+                |_| true,
+            ))
+        }
+
+        /// Extracts the requirements and confirms the first.
+        fn confirmed(&self) {
+            let view = self.extracted();
+            let first = view.document.requirements[0].id;
+            let changes = serde_json::json!({"inputs": [], "operations": [
+                {"op": "decide_requirement", "requirement": {"id": first.to_string()}, "decision": "confirm"}
+            ]});
+            self.projects
+                .lock()
+                .unwrap()
+                .apply_user_changes(&changes.to_string())
+                .unwrap();
+        }
+
+        fn plans(&self) -> usize {
+            let projects = self.projects.lock().unwrap();
+            projects
+                .current(&self.project)
+                .unwrap()
+                .document
+                .plans
+                .len()
+        }
+    }
+
+    fn plan_answer(sketch: &str) -> String {
+        serde_json::json!({
+            "feasible": true,
+            "reason": null,
+            "goal": "Write the greenhouse firmware.",
+            "tasks": [{
+                "key": "generate",
+                "title": "Write the sketch",
+                "action": "embedded.generate_firmware",
+                "params": serde_json::json!({ "sketch": sketch }).to_string(),
+                "depends_on": [],
+                "inputs": [],
+                "addresses": ["R1"]
+            }],
+            "limitations": ["Nothing compiles the firmware yet."]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_plan_is_generated_for_the_confirmed_requirements_as_a_draft() {
+        let setup = setup("plan", model(StructuredOutput::JsonSchema, 8_000));
+        setup.confirmed();
+        setup
+            .fake
+            .push_text([plan_answer("firmware/greenhouse/greenhouse.ino").as_str()]);
+        let PlanGenerationView::Planned {
+            tasks,
+            limitations,
+            project,
+        } = setup.generate_plan().unwrap()
+        else {
+            panic!("planned");
+        };
+        assert_eq!(tasks, 1);
+        assert_eq!(limitations, ["Nothing compiles the firmware yet."]);
+        let document = &project.document;
+        assert_eq!(document.domains[0].id.as_str(), "embedded");
+        let plan = &document.plans[0];
+        assert_eq!(plan.status, text2create_ir::model::PlanStatus::Draft {});
+        assert_eq!(plan.tasks[0].addresses, [document.requirements[0].id]);
+        let record = document.provenance.last().unwrap();
+        assert!(matches!(record.actor, Actor::Model { .. }));
+        // Only the confirmed requirement was sent.
+        let request = setup.fake.requests().pop().unwrap();
+        let context = &request.messages.last().unwrap().content;
+        assert!(context.contains("Fan on when warm"));
+        assert!(!context.contains("Fan driver"));
+    }
+
+    #[test]
+    fn no_plan_is_requested_without_confirmed_requirements() {
+        let setup = setup("plan-none", model(StructuredOutput::JsonSchema, 8_000));
+        setup.extracted();
+        let requests = setup.fake.requests().len();
+        let failure = setup.generate_plan().unwrap_err();
+        assert_eq!(failure.kind, "invalid_request");
+        assert!(
+            failure.message.contains("no confirmed requirements"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(setup.fake.requests().len(), requests);
+    }
+
+    #[test]
+    fn infeasible_and_invalid_plans_change_nothing() {
+        let setup = setup("plan-invalid", model(StructuredOutput::JsonSchema, 8_000));
+        setup.confirmed();
+        let infeasible = serde_json::json!({
+            "feasible": false, "reason": "No action can switch the fan.", "goal": null,
+            "tasks": [], "limitations": []
+        })
+        .to_string();
+        setup.fake.push_text([infeasible.as_str()]);
+        let PlanGenerationView::Infeasible { reason, .. } = setup.generate_plan().unwrap() else {
+            panic!("infeasible");
+        };
+        assert_eq!(reason, "No action can switch the fan.");
+        assert_eq!(setup.plans(), 0);
+
+        setup
+            .fake
+            .push_text([plan_answer("firmware/greenhouse.ino").as_str()]);
+        let failure = setup.generate_plan().unwrap_err();
+        assert_eq!(failure.kind, "invalid_output");
+        assert!(
+            failure.message.contains("named after its folder"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(setup.plans(), 0);
     }
 }
