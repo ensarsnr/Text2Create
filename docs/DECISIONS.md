@@ -51,6 +51,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0026](#adr-0026-ollama-adapter-and-listed-models) | Ollama adapter and listed models | Accepted (provisional) |
 | [ADR-0027](#adr-0027-gemini-adapter) | Gemini adapter | Accepted (provisional) |
 | [ADR-0028](#adr-0028-typed-tool-declarations-and-the-tool-registry) | Typed tool declarations and the tool registry | Accepted (provisional) |
+| [ADR-0029](#adr-0029-electronics-domain-and-reviewed-board-definitions) | Electronics domain and reviewed board definitions | Accepted (provisional) |
 
 ---
 
@@ -702,6 +703,47 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - The broker (#26) receives prepared runs that already match their declarations, and still has to resolve programs, confine paths to the project directory on disk, ask for approval, run, and record the run.
 - Plan tasks need parameters before tools can run from plans; that is part of plan generation (#24) and changes the Project IR.
 - The application does not use the registry yet; no tools are registered.
+
+## ADR-0029: Electronics domain and reviewed board definitions
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-25
+
+**Context:** The first workflow (an ESP32 climate fan controller, #31) needs boards, components, pins, and their connections in the Project IR, with rules that catch wiring mistakes before anything is built ([#30](https://github.com/ensarsnr/Text2Create/issues/30)). The domain mechanism exists (ADR-0014): compiled-in codecs with typed payloads and project-wide checks. Plan tasks may only use action kinds of registered domains, so plan generation (#24) waits for the domains (decided with the maintainer on 2026-12-25: #30, then #44, then #24). Board data that is wrong leads to wrong wiring, so it must cite official sources and say what was not verified. The firmware target belongs to the embedded domain (#44, [Project IR decision 7](PROJECT_IR.md#specification-decisions)).
+
+**Decision:**
+
+- **A `text2create-domains` crate** (no Tauri dependency, checked in CI, no new packages) with one module per domain and a `registry()` of every domain of the build. The application registers it for every project. The embedded domain (#44) will follow in the same crate, because it refers to electronics boards and pins.
+- **Three entity kinds** in `electronics` version 1:
+  - `board`: `definition`, the identifier of a reviewed board definition. Pins are not copied into projects.
+  - `component`: `designator` (such as `U2`), `part`, `supply` (a voltage range, required with power pins), `logic_voltage` (required with signal pins), and `pins`, each with a name and a function (`power_in`, `ground`, `digital_in`, `digital_out`, `bidirectional`, `analog_in`, `analog_out`, `pwm_in`, `i2c_sda`, `i2c_scl`, `uart_rx`, `uart_tx`). Functions are seen from the component.
+  - `net`: a `name` and two or more `endpoints`, each an entity and one of its pin names.
+  - Voltages are IR decimals in volts, compared exactly. Optional fields are present as `null`, as in the core.
+- **Project-wide rules** (`check_project`), over entities that are not rejected:
+  - endpoints are pins of boards and components;
+  - a pin is in at most one net, except board supply and ground pins, which are one node;
+  - ground connects only to ground;
+  - a board supply connects only to component power inputs whose range includes its voltage, and never to another voltage;
+  - power inputs are only on a supply;
+  - in signal nets, a pin that must be driven (inputs, I2C, bidirectional, PWM, serial input) is not on an input-only pin or a non-GPIO pin, an analog output is on a pin with an ADC, an analog input on a pin with a DAC, and a component that drives the net does not exceed the board's I/O voltage.
+  - Every error names the net, the pins, and the reason, with a JSON Pointer to the endpoint.
+- **Reviewed board definitions** are JSON files compiled into the crate, with typed loading that rejects unknown fields. Each lists its GPIOs (label, input-only, ADC channel, DAC, touch channel, strapping, usual reserved use), supplies, ground, and other pins; its notes cite source identifiers; its sources are official URLs; and a review section states what was verified and what was not. The first is `esp32_devkit_v1`: the functions of every GPIO and the 3.3 V supply were checked against Espressif's ESP-IDF GPIO summary, touch channel table, hardware design guidelines, esptool boot-mode page, and the ESP32-DevKitC user guide. Which GPIOs the DOIT board breaks out, their labels, and the 5 V VIN voltage could not be checked against a vendor document; the definition says so and asks for a check against the physical board. A test checks the definition against the documented facts.
+- **What the rules do not cover yet:** strapping pins, the JTAG and serial console pins, and ADC2 with Wi-Fi are recorded in the board data but produce no warning, because domain checks can only reject a project; warnings belong to the validation framework (#28). Resistors, pull-ups, level shifters, current limits, and component-to-component signals are not checked.
+
+**Alternatives considered:**
+
+- Copying board pins into each project as entities: projects would carry unreviewed copies that drift from the reviewed data.
+- A separate crate per domain: the embedded domain needs the electronics types, and one crate keeps the registry in one place.
+- Rules that warn instead of rejecting: the domain interface has no warnings, and a wiring mistake that is only a warning is easy to miss.
+- Using Espressif's ESP32-DevKitC, which has an official pinout, instead of the DOIT DevKit V1 that the first workflow names; it can be added later as data.
+
+**Validation required:** a check of the DOIT DevKit V1 header list and VIN against a physical board or a vendor document.
+
+**Consequences:**
+
+- Projects can now declare the `electronics` domain and record a design that passes the rules. Nothing proposes such entities yet; extraction reports domains but does not declare them.
+- New boards are added as reviewed data with sources; new rules or fields change the domain version and need a migration (ADR-0016).
+- No new packages.
 
 ---
 

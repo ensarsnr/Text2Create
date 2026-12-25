@@ -249,6 +249,8 @@ The core treats payloads as opaque until the domain codec has processed them. Fo
 
 A domain can also check project-wide rules that span records (`check_project`, invariant 13), and it migrates its own payloads between its versions (`migrate_entity`, see [Migrations](#migrations)). Domains evolve independently: each has its own version. A test-only example domain demonstrates the interface in #10, and test-only version 2 domains demonstrate migrations in #11.
 
+The `electronics` domain (#30, [ADR-0029](DECISIONS.md#adr-0029-electronics-domain-and-reviewed-board-definitions)) is the first real domain, in the `text2create-domains` crate. It defines `electronics.board` (a reviewed board definition by its identifier, such as `esp32_devkit_v1`), `electronics.component` (designator, part, supply range, logic voltage, and named pins with functions), and `electronics.net` (connected pins of boards and components). Its project-wide rules reject a pin that must be driven on an input-only pin, analog signals on pins without an ADC or DAC, signals above the board's I/O voltage, supplies outside a component's range, ground connected to anything but ground, power pins not on a supply, and a pin in two nets; rejected entities are ignored. Board definitions are JSON files in the crate with their sources and a review note.
+
 ## Loading Pipeline
 
 Loading is the only way to obtain a validated project. The loader never writes to the source.
@@ -414,7 +416,7 @@ Fixtures are compared byte for byte. These comparisons also detect dependency ch
 
 ## Example
 
-An excerpt of an illustrative project for the first workflow (ESP32 climate fan controller), in canonical form. Only the target board, ESP32 DevKit V1, is a confirmed choice. The sensor, its wiring, and the firmware target identifier are illustrative and remain `proposed`; the reference specification is defined in [#31](https://github.com/ensarsnr/Text2Create/issues/31). The `electronics` and `embedded` payloads only illustrate the shape; their schemas are not designed yet.
+An excerpt of an illustrative project for the first workflow (ESP32 climate fan controller), in canonical form. Only the target board, ESP32 DevKit V1, is a confirmed choice. The sensor, its wiring, and the firmware target identifier are illustrative and remain `proposed`; the reference specification is defined in [#31](https://github.com/ensarsnr/Text2Create/issues/31). The `electronics` payload follows the electronics domain ([ADR-0029](DECISIONS.md#adr-0029-electronics-domain-and-reviewed-board-definitions)); the `embedded` domain is not designed yet (#44).
 
 ```json
 {
@@ -484,9 +486,30 @@ An excerpt of an illustrative project for the first workflow (ESP32 climate fan 
       },
       "data": {
         "designator": "U2",
-        "interface": "i2c",
         "part": "SHT31 breakout (illustrative)",
-        "role": "sensor"
+        "supply": {
+          "min": "2.4",
+          "max": "5.5"
+        },
+        "logic_voltage": "3.3",
+        "pins": [
+          {
+            "name": "GND",
+            "function": "ground"
+          },
+          {
+            "name": "SCL",
+            "function": "i2c_scl"
+          },
+          {
+            "name": "SDA",
+            "function": "i2c_sda"
+          },
+          {
+            "name": "VIN",
+            "function": "power_in"
+          }
+        ]
       }
     }
   ]
