@@ -674,7 +674,104 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     provenance: new_record(prv),
                     goal: goal.clone(),
                     status: PlanStatus::Draft {},
+                    revises: None,
                     tasks: new_tasks,
+                });
+            }
+            Operation::EditTask {
+                task,
+                title,
+                action,
+                params,
+                depends_on,
+                inputs,
+                expected_outputs,
+                addresses,
+            } => {
+                let id = self.resolve(task)?;
+                let plan_id = self.draft_plan_of(id)?;
+                let edited = Task {
+                    id,
+                    title: title.clone(),
+                    action: action.clone(),
+                    params: params.clone(),
+                    depends_on: self.resolve_all(depends_on)?,
+                    inputs: self.resolve_all(inputs)?,
+                    expected_outputs: self.resolve_all(expected_outputs)?,
+                    addresses: self.resolve_all(addresses)?,
+                    disposition: TaskDisposition::Active {},
+                };
+                let touched = self.touch(plan_id.record());
+                let p = plan_mut(&mut self.document, plan_id);
+                let t = p.tasks.iter_mut().find(|t| t.id == id).expect("resolved");
+                *t = Task {
+                    disposition: t.disposition.clone(),
+                    ..edited
+                };
+                bump_if(touched, p.id, &mut p.provenance, prv)?;
+            }
+            Operation::RemoveTask { task } => {
+                let id = self.resolve(task)?;
+                let plan_id = self.draft_plan_of(id)?;
+                let touched = self.touch(plan_id.record());
+                let p = plan_mut(&mut self.document, plan_id);
+                if p.tasks.iter().any(|t| t.depends_on.contains(&id)) {
+                    return fail(WriteErrorKind::InvalidTransition(
+                        "other tasks depend on this task; change them first",
+                    ));
+                }
+                p.tasks.retain(|t| t.id != id);
+                bump_if(touched, p.id, &mut p.provenance, prv)?;
+            }
+            Operation::RevisePlan { temp, plan } => {
+                let revised = self.resolve(plan)?;
+                let source = self
+                    .document
+                    .plans
+                    .iter()
+                    .find(|p| p.id == revised)
+                    .expect("resolved")
+                    .clone();
+                if matches!(source.status, PlanStatus::Draft {}) {
+                    return fail(WriteErrorKind::InvalidTransition(
+                        "a draft plan is edited, not revised",
+                    ));
+                }
+                let id = self.allocate(PlanId::from_uuid);
+                self.declare(temp, id.record())?;
+                let active: Vec<&Task> = source
+                    .tasks
+                    .iter()
+                    .filter(|t| matches!(t.disposition, TaskDisposition::Active {}))
+                    .collect();
+                let new_ids: BTreeMap<TaskId, TaskId> = active
+                    .iter()
+                    .map(|t| (t.id, self.allocate(TaskId::from_uuid)))
+                    .collect();
+                for new_id in new_ids.values() {
+                    self.created.insert(new_id.record());
+                }
+                let mut tasks: Vec<Task> = active
+                    .iter()
+                    .map(|t| Task {
+                        id: new_ids[&t.id],
+                        depends_on: t
+                            .depends_on
+                            .iter()
+                            .filter_map(|d| new_ids.get(d).copied())
+                            .collect(),
+                        disposition: TaskDisposition::Active {},
+                        ..(*t).clone()
+                    })
+                    .collect();
+                tasks.sort_by_key(|t| t.id);
+                self.document.plans.push(Plan {
+                    id,
+                    provenance: new_record(prv),
+                    goal: source.goal.clone(),
+                    status: PlanStatus::Draft {},
+                    revises: Some(revised),
+                    tasks,
                 });
             }
             Operation::DecidePlan { plan, decision } => {
@@ -682,6 +779,7 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                 let id = self.resolve(plan)?;
                 let touched = self.touch(id.record());
                 let p = plan_mut(&mut self.document, id);
+                let revises = p.revises;
                 p.status = match (decision, &p.status) {
                     (PlanDecision::Approve, PlanStatus::Draft {}) => {
                         PlanStatus::Approved { by: prv }
@@ -698,7 +796,21 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
                     }
                     (PlanDecision::Archive, _) => PlanStatus::Archived { by: prv },
                 };
+                let approved = matches!(p.status, PlanStatus::Approved { .. });
                 bump_if(touched, p.id, &mut p.provenance, prv)?;
+                // The new version replaces the approved plan it revises.
+                if let (true, Some(old)) = (approved, revises)
+                    && self
+                        .document
+                        .plans
+                        .iter()
+                        .any(|p| p.id == old && matches!(p.status, PlanStatus::Approved { .. }))
+                {
+                    let touched = self.touch(old.record());
+                    let p = plan_mut(&mut self.document, old);
+                    p.status = PlanStatus::Archived { by: prv };
+                    bump_if(touched, p.id, &mut p.provenance, prv)?;
+                }
             }
             Operation::SetTaskDisposition { task, disposition } => {
                 self.require_user("only the user can skip or cancel a task")?;
@@ -768,11 +880,28 @@ impl<'s, 'e, 'r> Writer<'s, 'e, 'r> {
         Ok(())
     }
 
+    /// The plan of task `id`, which must be a draft.
+    fn draft_plan_of(&self, id: TaskId) -> Result<PlanId, WriteErrorKind> {
+        let plan = self
+            .document
+            .plans
+            .iter()
+            .find(|p| p.tasks.iter().any(|t| t.id == id))
+            .expect("resolved");
+        if !matches!(plan.status, PlanStatus::Draft {}) {
+            return fail(WriteErrorKind::InvalidTransition(
+                "only tasks of a draft plan can be changed; revise the plan instead",
+            ));
+        }
+        Ok(plan.id)
+    }
+
     fn new_task(&mut self, task: &NewTask, id: TaskId) -> Result<Task, WriteErrorKind> {
         Ok(Task {
             id,
             title: task.title.clone(),
             action: task.action.clone(),
+            params: task.params.clone(),
             depends_on: self.resolve_all(&task.depends_on)?,
             inputs: self.resolve_all(&task.inputs)?,
             expected_outputs: self.resolve_all(&task.expected_outputs)?,

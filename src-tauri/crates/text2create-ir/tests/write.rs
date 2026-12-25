@@ -576,6 +576,245 @@ fn task_dispositions() {
     }
 }
 
+fn task(title: &str, action: &str, params: Value, depends_on: Value) -> Value {
+    let mut task = json!({
+        "title": title, "action": action, "depends_on": depends_on,
+        "inputs": [], "expected_outputs": [], "addresses": []
+    });
+    if params != json!(null) {
+        task["params"] = params;
+    }
+    task
+}
+
+fn plan_by_goal(h: &Harness, goal: &str) -> text2create_ir::model::Plan {
+    h.project
+        .document()
+        .plans
+        .iter()
+        .find(|p| p.goal.as_str() == goal)
+        .unwrap()
+        .clone()
+}
+
+fn plan(n: u32) -> text2create_ir::model::Plan {
+    let id = id("pln", n);
+    h_plan(&Harness::example(), &id)
+}
+
+fn h_plan(h: &Harness, id: &str) -> text2create_ir::model::Plan {
+    h.project
+        .document()
+        .plans
+        .iter()
+        .find(|p| p.id.to_string() == id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn task_parameters_are_stored_and_omitted_when_empty() {
+    let mut h = Harness::example();
+    h.ok(&model(), json!([{"op": "add_plan", "goal": "Build", "tasks": [
+        task("Build", "example.build", json!({"target": "esp32", "defines": ["A", "B"], "jobs": 4}), json!([])),
+        task("Inspect", "example.inspect", json!(null), json!([]))
+    ]}]));
+    let plan = plan_by_goal(&h, "Build");
+    let build = plan
+        .tasks
+        .iter()
+        .find(|t| t.title.as_str() == "Build")
+        .unwrap();
+    assert_eq!(
+        build.params.to_value(),
+        json!({"defines": ["A", "B"], "jobs": 4, "target": "esp32"})
+    );
+    let canonical = h.canonical();
+    assert!(canonical.contains("\"params\": {"));
+    // The task without parameters has no `params` field.
+    assert_eq!(canonical.matches("\"params\"").count(), 1);
+    assert_eq!(
+        load(canonical.as_bytes()).unwrap().document(),
+        h.project.document()
+    );
+
+    for (params, message) in [
+        (json!({}), "empty parameters must be omitted"),
+        (json!({"Target": "x"}), "invalid parameter name `Target`"),
+        (
+            json!({"ratio": 1.5}),
+            "the parameter `ratio` contains a number that is not an integer",
+        ),
+        (
+            json!({"text": "x".repeat(17 * 1024)}),
+            "the parameters are larger than 16384 bytes",
+        ),
+        (json!("esp32"), "invalid type"),
+    ] {
+        let operations = json!([{"op": "add_plan", "goal": "Bad", "tasks": [
+            task("Build", "example.build", params, json!([]))
+        ]}]);
+        let error = serde_json::from_value::<ChangeSet>(json!({"operations": operations}))
+            .expect_err("rejected");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[test]
+fn tasks_of_draft_plans_can_be_edited_and_removed() {
+    let mut h = Harness::example();
+    h.ok(&model(), json!([{"op": "add_plan", "goal": "Build", "tasks": [
+        {"temp": "a", "title": "A", "action": "example.build", "depends_on": [], "inputs": [], "expected_outputs": [], "addresses": []},
+        {"title": "B", "action": "example.inspect", "depends_on": [by_temp("a")], "inputs": [], "expected_outputs": [], "addresses": []}
+    ]}]));
+    let created = plan_by_goal(&h, "Build");
+    let plan_id = created.id;
+    let task_id = |title: &str| {
+        created
+            .tasks
+            .iter()
+            .find(|t| t.title.as_str() == title)
+            .unwrap()
+            .id
+    };
+    let (a, b) = (task_id("A"), task_id("B"));
+    let edit = |task_id: text2create_ir::ids::TaskId, depends_on: Value| {
+        json!({"op": "edit_task", "task": {"id": task_id.to_string()}, "title": "Edited",
+               "action": "example.inspect", "params": {"level": 2}, "depends_on": depends_on,
+               "inputs": [by_id("ent", 21)], "expected_outputs": [], "addresses": [by_id("req", 11)]})
+    };
+    // The user reorders the tasks: A now runs after B.
+    let edited = h.ok(
+        &user(),
+        json!([edit(b, json!([])), edit(a, json!([{"id": b.to_string()}]))]),
+    );
+    let plan = h_plan(&h, &plan_id.to_string());
+    assert_eq!(
+        (plan.provenance.rev, plan.provenance.modified),
+        (2, edited.provenance)
+    );
+    let task_a = plan.tasks.iter().find(|t| t.id == a).unwrap();
+    assert_eq!(task_a.depends_on, [b]);
+    assert_eq!(task_a.title.as_str(), "Edited");
+    assert_eq!(task_a.params.to_value(), json!({"level": 2}));
+    let actor = &h.project.document().provenance.last().unwrap().actor;
+    assert_eq!(*actor, Actor::User {});
+
+    // A cycle, a dependency outside the plan, and removing a task that
+    // another task depends on are rejected.
+    assert_eq!(
+        rule(h.rejected(&user(), json!([edit(b, json!([{"id": a.to_string()}]))]))),
+        Rule::TaskDependencies
+    );
+    assert_eq!(
+        rule(h.rejected(&user(), json!([edit(b, json!([by_id("tsk", 61)]))]))),
+        Rule::TaskDependencies
+    );
+    assert!(matches!(
+        kind(h.rejected(
+            &user(),
+            json!([{"op": "remove_task", "task": {"id": b.to_string()}}])
+        )),
+        WriteErrorKind::InvalidTransition("other tasks depend on this task; change them first")
+    ));
+    h.ok(
+        &user(),
+        json!([{"op": "remove_task", "task": {"id": a.to_string()}}]),
+    );
+    let plan = h_plan(&h, &plan_id.to_string());
+    assert_eq!(plan.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [b]);
+
+    // Tasks of approved and archived plans cannot be changed.
+    for task_id in [61, 64] {
+        let task_ref = by_id("tsk", task_id);
+        for operation in [
+            json!({"op": "remove_task", "task": task_ref}),
+            json!({"op": "edit_task", "task": task_ref, "title": "X", "action": "example.build",
+                   "depends_on": [], "inputs": [], "expected_outputs": [], "addresses": []}),
+        ] {
+            assert!(matches!(
+                kind(h.rejected(&user(), json!([operation]))),
+                WriteErrorKind::InvalidTransition(
+                    "only tasks of a draft plan can be changed; revise the plan instead"
+                )
+            ));
+        }
+    }
+}
+
+#[test]
+fn approved_plans_are_changed_through_a_new_version() {
+    let mut h = Harness::example();
+    let old = plan(51);
+    h.ok(
+        &model(),
+        json!([{"op": "revise_plan", "plan": by_id("pln", 51)}]),
+    );
+    let revision = h
+        .project
+        .document()
+        .plans
+        .iter()
+        .find(|p| p.revises.is_some())
+        .unwrap()
+        .clone();
+    let new_id = revision.id;
+    assert_eq!(revision.status, PlanStatus::Draft {});
+    assert_eq!(revision.revises, Some(old.id));
+    assert_eq!(revision.goal, old.goal);
+    // The two active tasks are copied under new identifiers, with their
+    // dependency; the skipped task is not.
+    assert_eq!(revision.tasks.len(), 2);
+    let build = revision
+        .tasks
+        .iter()
+        .find(|t| t.action.as_str() == "example.build")
+        .unwrap();
+    let inspect = revision
+        .tasks
+        .iter()
+        .find(|t| t.action.as_str() == "example.inspect")
+        .unwrap();
+    assert!(
+        old.tasks
+            .iter()
+            .all(|t| t.id != build.id && t.id != inspect.id)
+    );
+    assert_eq!(inspect.depends_on, [build.id]);
+    // The approved plan is unchanged until the new version is approved.
+    assert_eq!(h_plan(&h, &old.id.to_string()), old);
+
+    let approved = h.ok(
+        &user(),
+        json!([{"op": "decide_plan", "plan": {"id": new_id.to_string()}, "decision": "approve"}]),
+    );
+    let old_now = h_plan(&h, &old.id.to_string());
+    assert_eq!(
+        old_now.status,
+        PlanStatus::Archived {
+            by: approved.provenance
+        }
+    );
+    assert_eq!(old_now.provenance.modified, approved.provenance);
+    assert_eq!(
+        h_plan(&h, &new_id.to_string()).status,
+        PlanStatus::Approved {
+            by: approved.provenance
+        }
+    );
+    // A draft is edited, not revised.
+    assert!(matches!(
+        kind(h.rejected(
+            &model(),
+            json!([{"op": "revise_plan", "plan": by_id("pln", 53)}])
+        )),
+        WriteErrorKind::InvalidTransition("a draft plan is edited, not revised")
+    ));
+    // The revision survives a reload.
+    let reloaded = load(h.canonical().as_bytes()).unwrap();
+    assert_eq!(reloaded.document(), h.project.document());
+}
+
 #[test]
 fn validation_results_from_tools_and_the_system() {
     let mut h = Harness::example();

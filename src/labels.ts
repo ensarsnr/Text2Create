@@ -188,7 +188,10 @@ const OPERATIONS: Record<string, string> = {
   record_artifact_content: "Wrote a file",
   add_link: "Added a link",
   add_plan: "Added a plan",
-  decide_plan: "Approved or rejected a plan",
+  edit_task: "Edited a task",
+  remove_task: "Removed a task",
+  revise_plan: "Started a new version of a plan",
+  decide_plan: "Approved or archived a plan",
   set_task_disposition: "Changed a task",
   record_validation: "Recorded a validation",
 };

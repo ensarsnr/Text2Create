@@ -283,3 +283,31 @@ fn diagnostics_per_validation_result_are_limited() {
         Rule::Limit,
     );
 }
+
+#[test]
+fn rule_14_a_plan_revises_another_approved_or_archived_plan() {
+    // Plan 53 is a draft; plan 51 is approved and plan 52 archived.
+    let revises = |plan: usize, revised: u32| {
+        mutate(move |v| v["plans"][plan]["revises"] = json!(id("pln", revised)))
+    };
+    revises(2, 51).unwrap();
+    revises(2, 52).unwrap();
+    assert_rule(revises(0, 53), Rule::PlanRevision);
+    assert_rule(revises(2, 53), Rule::PlanRevision);
+    assert_rule(revises(2, 99), Rule::ReferenceResolves);
+}
+
+#[test]
+fn fields_added_to_format_v1_are_omitted_when_empty() {
+    // `revises` and `params` may be absent, as in documents written before
+    // they existed, but are never written as null or as an empty object.
+    let error = |change: Change| common::error_text(mutate(change));
+    assert!(
+        error(Box::new(|v| v["plans"][2]["revises"] = json!(null))).contains("/plans/2/revises")
+    );
+    assert!(
+        error(Box::new(|v| v["plans"][0]["tasks"][0]["params"] = json!({})))
+            .contains("empty parameters must be omitted")
+    );
+    mutate(|v| v["plans"][0]["tasks"][0]["params"] = json!({"target": "esp32"})).unwrap();
+}

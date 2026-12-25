@@ -53,6 +53,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0028](#adr-0028-typed-tool-declarations-and-the-tool-registry) | Typed tool declarations and the tool registry | Accepted (provisional) |
 | [ADR-0029](#adr-0029-electronics-domain-and-reviewed-board-definitions) | Electronics domain and reviewed board definitions | Accepted (provisional) |
 | [ADR-0030](#adr-0030-embedded-domain-firmware-builds-and-signal-mapping) | Embedded domain: firmware, builds, and signal mapping | Accepted (provisional) |
+| [ADR-0031](#adr-0031-task-parameters-plan-editing-and-plan-versions) | Task parameters, plan editing, and plan versions | Accepted (provisional) |
 
 ---
 
@@ -702,7 +703,7 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 - Every engineering tool (#33, #35) is a small adapter with a reviewed declaration; adding a capability changes the declaration and its version.
 - The broker (#26) receives prepared runs that already match their declarations, and still has to resolve programs, confine paths to the project directory on disk, ask for approval, run, and record the run.
-- Plan tasks need parameters before tools can run from plans; that is part of plan generation (#24) and changes the Project IR.
+- Plan tasks need parameters before tools can run from plans; that is part of plan generation (#24) and changes the Project IR (added in ADR-0031).
 - The application does not use the registry yet; no tools are registered.
 
 ## ADR-0029: Electronics domain and reviewed board definitions
@@ -783,6 +784,39 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - Projects can declare `embedded` and record the firmware and builds of the ESP32 example; nothing proposes them yet (#34).
 - Rejecting a board needs its firmware rejected first, as with its nets.
 - New boards add their firmware identifiers as reviewed data; new frameworks, toolchains, or fields change the domain version.
+- No new packages.
+
+## ADR-0031: Task parameters, plan editing, and plan versions
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-25
+
+**Context:** Plan generation and review ([#24](https://github.com/ensarsnr/Text2Create/issues/24)) needs plans whose tasks can run: a task names an action, but tools need parameters (ADR-0028), and the plan check only looked for a registered tool. The user must be able to edit a draft (reorder, remove, adjust parameters) with provenance, and an approved plan must stay as approved, with changes in a new version. The Project IR already has plans, dependencies without cycles, confirmed requirements only, and approval by the user. On 2026-12-25 the maintainer decided that task parameters go into format v1 as an optional field, without format v2, because no release exists yet and the application cannot migrate projects before the approval flow (#26). No tool is registered in the application yet (Arduino CLI is #33), and some actions, such as generating firmware with a model (#34), are not programs; how plans name those is left to the generation work.
+
+**Decision:**
+
+- **`Task.params`**: a JSON object for the tool that performs the action, with at most 32 entries named `[a-z][a-z0-9_]*`, no floating-point numbers, and at most 16 KiB in compact JSON. The IR checks only this form; the meaning belongs to the tool's declaration.
+- **`Plan.revises`**: the plan a plan is a new version of. It references another plan that is approved or archived (invariant 14).
+- **Both fields are optional and omitted when empty**, never written as `{}` or `null`, so documents written before them load unchanged and the canonical form stays unique. They are the documented exceptions to "every field is present".
+- **Editing a draft:** `edit_task` replaces a task's title, action, parameters, dependencies, inputs, outputs, and addressed requirements; `remove_task` removes a task that no other task depends on. Reordering is editing dependencies, because tasks have no order other than their dependencies. Every edit is a change set with its provenance (the user's edits have the user as actor) and is checked by every invariant, so cycles, dependencies outside the plan, and unconfirmed requirements are rejected. `add_plan` accepts parameters for its tasks.
+- **Approved plans are immutable.** `edit_task` and `remove_task` refuse tasks of approved and archived plans. `revise_plan` creates a draft that revises an approved or archived plan, with its goal and copies of its active tasks under new IDs (dependencies on tasks that are not copied are dropped). Approving the new version archives the approved plan it revises, in the same change. Skipping and cancelling tasks of an approved plan stay allowed: they record a decision not to run a task, not a change of the plan.
+- **The plan check prepares every active task.** `Registry::check_plan` now does what a run would do before approval: it finds the tool for the action (its latest version), validates the parameters against the declaration with JSON Pointers, and lets the tool prepare the run and checks it against the permissions. Every failing task is reported with the reason. Nothing runs.
+
+**Alternatives considered:**
+
+- Format v2 with a migration: the application cannot apply migrations before the approval flow (#26), and no released documents need one.
+- `params` as a required field written as `{}`: earlier v1 documents would fail to load.
+- Parameters validated by the IR against the tool declaration: the IR would depend on the tools crate, and invariants would change when a tool's declaration changes.
+- Editing an approved plan in place with a version counter: the approved content would be lost, and history would show the approval on content the user did not approve.
+- Keeping skipped tasks in a new version: they would be active again in the copy; the user can add them back.
+
+**Validation required:** none; the plan generation work (#24) and the review screen (#29) use these operations.
+
+**Consequences:**
+
+- Plans can carry runnable parameters, and the user can edit drafts and create new versions of approved plans. No command exposes these operations to the frontend yet, and nothing generates plans yet.
+- A plan passes the plan check only when every active task has a registered tool; with no tools registered in the application, no plan passes yet. Actions that are not programs need a decision before plan generation.
+- Plans do not pin a tool version; the check uses the latest version.
 - No new packages.
 
 ---

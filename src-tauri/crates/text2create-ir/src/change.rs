@@ -12,6 +12,7 @@
 use crate::ids::{ArtifactId, EntityId, PlanId, RecordRef, RequirementId, TaskId};
 use crate::model::{
     Diagnostic, InputRef, Outcome, Ownership, Priority, RequirementKind, RequirementOrigin,
+    TaskParams,
 };
 use crate::scalar::{Digest, DomainId, Kind, ProjectPath, ScalarError, Text};
 use crate::strict::{self, StrictJsonError};
@@ -223,7 +224,31 @@ pub enum Operation {
         goal: Text<500>,
         tasks: Vec<NewTask>,
     },
-    /// Approves a draft plan or archives a plan. User only.
+    /// Replaces the content of a task of a draft plan. Its dependencies refer
+    /// to tasks of the same plan; changing them is how tasks are reordered.
+    EditTask {
+        task: Ref<TaskId>,
+        title: Text<200>,
+        action: Kind,
+        #[serde(default, skip_serializing_if = "TaskParams::is_empty")]
+        params: TaskParams,
+        depends_on: Vec<Ref<TaskId>>,
+        inputs: Vec<Ref<RecordRef>>,
+        expected_outputs: Vec<Ref<ArtifactId>>,
+        addresses: Vec<Ref<RequirementId>>,
+    },
+    /// Removes a task from a draft plan. No other task may depend on it.
+    RemoveTask { task: Ref<TaskId> },
+    /// Adds a `draft` plan that is a new version of an approved or archived
+    /// plan, with copies of its active tasks under new identifiers.
+    /// Approving the new plan archives the plan it revises.
+    RevisePlan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temp: Option<TempId>,
+        plan: Ref<PlanId>,
+    },
+    /// Approves a draft plan or archives a plan. User only. Approving a
+    /// plan that revises an approved plan archives that plan.
     DecidePlan {
         plan: Ref<PlanId>,
         decision: PlanDecision,
@@ -254,6 +279,9 @@ pub struct NewTask {
     pub temp: Option<TempId>,
     pub title: Text<200>,
     pub action: Kind,
+    /// Parameters for the tool that performs the action (ADR-0031).
+    #[serde(default, skip_serializing_if = "TaskParams::is_empty")]
+    pub params: TaskParams,
     pub depends_on: Vec<Ref<TaskId>>,
     pub inputs: Vec<Ref<RecordRef>>,
     pub expected_outputs: Vec<Ref<ArtifactId>>,

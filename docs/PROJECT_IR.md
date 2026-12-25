@@ -201,7 +201,9 @@ Domains can register additional link kinds with allowed endpoint types. Internal
 
 ### Plans and Tasks
 
-A plan has `goal`, `status` (`draft`; `approved` (`by`); `archived` (`by`)), and `tasks`.
+A plan has `goal`, `status` (`draft`; `approved` (`by`); `archived` (`by`)), `revises` (the plan it is a new version of; omitted when none), and `tasks`.
+
+An approved plan is not edited. To change it, a new version is created: a draft that `revises` it, with copies of its active tasks under new IDs. The draft is edited and approved like any plan, and approving it archives the plan it revises ([ADR-0031](DECISIONS.md#adr-0031-task-parameters-plan-editing-and-plan-versions)).
 
 A task describes planned work only:
 
@@ -209,11 +211,14 @@ A task describes planned work only:
 | --- | --- |
 | `title` | `Text<200>` |
 | `action` | A registered action kind, for example `embedded.arduino_cli.compile` |
+| `params` | Parameters for the tool that performs the action: a JSON object with at most 32 entries named `[a-z][a-z0-9_]*`, without floating-point numbers, at most 16 KiB in compact JSON; omitted when empty. The IR checks only this form; the tool registry checks them against the tool's declaration (ADR-0028, ADR-0031) |
 | `depends_on` | Tasks in the same plan; must be acyclic |
 | `inputs` | Record references |
 | `expected_outputs` | Artifact IDs |
 | `addresses` | Confirmed requirement IDs |
 | `disposition` | `active`; `skipped` (`by`); `cancelled` (`by`) |
+
+`params` and `revises` were added to format v1 after it was first specified. They are omitted when empty, never written as `{}` or `null`, so documents written before them stay valid without a migration (ADR-0031).
 
 Tasks have no execution status. Whether a task is running, succeeded, or failed is derived from its task runs, which are stored outside the IR. A completed plan is likewise derived, not stored.
 
@@ -310,6 +315,7 @@ A loaded project satisfies all of the following:
 11. Entity payloads are in canonical form.
 12. `TaskRunId` references are not resolved in v1, because task runs are stored outside the IR.
 13. The project-wide rules of every listed domain hold (`check_project`). They are checked after rules 1–12.
+14. A plan's `revises` references another plan that is approved or archived.
 
 Rules 6–8 are data integrity rules. They prevent, for example, a model-attributed change from confirming a requirement or recording a validation result. They are not an approval workflow, which is defined in #26.
 
@@ -340,16 +346,16 @@ Provenance records are only appended. An approval check (#26) can inspect the so
 | Entities | `add_entity` (`proposed`), `edit_entity`, `decide_entity` (accept or reject) |
 | Artifacts | `add_artifact` (without content), `record_artifact_content` |
 | Links | `add_link` |
-| Plans and tasks | `add_plan` (`draft`, with its tasks), `decide_plan` (approve a draft, or archive), `set_task_disposition` (skip or cancel an active task) |
+| Plans and tasks | `add_plan` (`draft`, with its tasks and their parameters), `edit_task` and `remove_task` (tasks of a draft), `revise_plan` (a draft that is a new version of an approved or archived plan), `decide_plan` (approve a draft, or archive; approving a new version archives the approved plan it revises), `set_task_disposition` (skip or cancel an active task) |
 | Validation results | `record_validation` |
 
 **Rules:**
 
 - Decision operations (`decide_*`, `supersede_requirement`, `set_task_disposition`) are accepted only from the user. `record_validation` is accepted only from a tool or the system.
-- Only the user can edit a requirement or entity that is no longer `proposed`; the decision is kept. Superseded requirements cannot be edited or decided again. A plan can be approved only as a draft, archived plans are final, and only active tasks of plans that are not archived can be skipped or cancelled.
+- Only the user can edit a requirement or entity that is no longer `proposed`; the decision is kept. Superseded requirements cannot be edited or decided again. A plan can be approved only as a draft, archived plans are final, and only active tasks of plans that are not archived can be skipped or cancelled. Only tasks of a draft can be edited or removed; editing dependencies is how tasks are reordered, and a task that another task depends on cannot be removed. Approved and archived plans are changed through `revise_plan`.
 - A new record can be given a temporary reference so that later operations of the same change set can refer to it. Temporary references must be declared before they are used, declared only once, used at least once, and refer to the expected record type. References inside domain payloads must use identifiers of existing records.
 - Inputs must reference existing records. A change set without operations is rejected.
-- v1 has no operations that remove records. Only a rollback, which is not a change set operation, can remove records (see [History and Rollback](#history-and-rollback)).
+- The only operation that removes a record is `remove_task`, for a task of a draft, which was never approved and so never ran. Otherwise only a rollback, which is not a change set operation, can remove records (see [History and Rollback](#history-and-rollback)).
 
 ## History and Rollback
 
@@ -573,6 +579,7 @@ Decisions taken while specifying v1, with the alternatives that were rejected. C
 | 7 | Embedded (firmware) domain schema | Its own issue, [#44](https://github.com/ensarsnr/Text2Create/issues/44). Electronics (#30) owns boards, components, pins, nets, and power; embedded owns firmware targets, toolchains, build configuration, and the mapping of firmware signals to pins, which it checks against the electronics design ([ADR-0030](DECISIONS.md#adr-0030-embedded-domain-firmware-builds-and-signal-mapping)). | Including it in #30 |
 | 8 | Error locations | JSON Pointers, recorded only after a parse has failed ([ADR-0016](DECISIONS.md#adr-0016-project-ir-error-locations-and-versioned-migrations)) | Line and column only; a JSON Schema validator |
 | 9 | Migration of older documents | On the JSON value, recorded as `system` provenance per step, then fully revalidated | Keeping Rust types for every old version; migrating without provenance |
+| 10 | Fields added to v1 later (`params`, `revises`) | Optional and omitted when empty, so earlier v1 documents stay valid; decided with the maintainer on 2026-12-25 because no release exists yet ([ADR-0031](DECISIONS.md#adr-0031-task-parameters-plan-editing-and-plan-versions)) | Format v2 with a migration, which the application cannot apply before the approval flow (#26) |
 
 ## Open Questions
 

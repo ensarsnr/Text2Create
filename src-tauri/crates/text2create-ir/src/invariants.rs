@@ -46,6 +46,8 @@ pub enum Rule {
     /// 13. A rule of a domain listed in `domains`, checked by
     ///     [`crate::domain::DomainCodec::check_project`].
     DomainRule,
+    /// 14. A plan revises another plan that is approved or archived.
+    PlanRevision,
 }
 
 /// A loaded document violates an invariant.
@@ -423,6 +425,26 @@ pub(crate) fn check(
         record_provenance(&plan_at.key("provenance"), &plan.id, &plan.provenance)?;
         if let PlanStatus::Approved { by } | PlanStatus::Archived { by } = &plan.status {
             user_decision(&plan_at.key("status").key("by"), &plan.id, *by)?;
+        }
+        // Rule 14.
+        if let Some(revised) = plan.revises {
+            let at = plan_at.key("revises");
+            resolve(&at, &plan.id, RecordRef::Plan(revised))?;
+            let revised_plan = doc
+                .plans
+                .iter()
+                .find(|p| p.id == revised)
+                .expect("resolved above");
+            if revised == plan.id || matches!(revised_plan.status, PlanStatus::Draft {}) {
+                return fail(
+                    Rule::PlanRevision,
+                    &at,
+                    format_args!(
+                        "plan `{}` revises `{revised}`, which is not another approved or archived plan",
+                        plan.id
+                    ),
+                );
+            }
         }
         let local: BTreeSet<TaskId> = plan.tasks.iter().map(|t| t.id).collect();
         for (t, task) in plan.tasks.iter().enumerate() {
