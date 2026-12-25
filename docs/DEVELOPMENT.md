@@ -21,6 +21,7 @@ The repository contains a minimal desktop application skeleton: a Tauri 2 shell,
 │   │   ├── text2create-ir/     Project IR v1 library (no Tauri dependency)
 │   │   ├── text2create-providers/  AI provider adapters over HTTP (no Tauri dependency)
 │   │   ├── text2create-store/  SQLite project persistence (no Tauri dependency)
+│   │   ├── text2create-tools/  Typed tool declarations and the tool registry (no Tauri dependency)
 │   │   └── text2create-understand/  AI features that turn user input into Project IR records (no Tauri dependency)
 │   ├── permissions/      Generated command permissions (do not edit)
 │   ├── icons/            Application icons (Tauri template placeholders)

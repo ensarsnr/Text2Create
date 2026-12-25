@@ -147,6 +147,8 @@ Proposed rules:
 - Commands are executed with argument lists, not by concatenating shell strings.
 - Approvals and executions are recorded for auditability.
 
+Tool declarations and the registry are implemented in the `text2create-tools` crate (no Tauri dependency, [ADR-0028](DECISIONS.md#adr-0028-typed-tool-declarations-and-the-tool-registry)): each tool is identified by the action kind it performs and a version, and declares typed parameters, outputs, the project files, programs, hosts, and hardware it may use, and its impact (`ReadOnly`, `ProjectChange`, or `Consequential`, never lower than its permissions imply). Parameters are validated before anything runs, with the location of every problem. A tool does not run anything: it prepares an invocation (one declared program and an argument list), which the registry refuses if it goes beyond the declaration. Plans whose active tasks name an unregistered tool fail the registry's check. Running prepared invocations, approvals, and logs are the execution broker's (#26, #27).
+
 **Open:** sandboxing options on macOS, approval granularity (per action, per plan, per session), and how to present risk clearly to users.
 
 ### Validation Engine (Proposal)

@@ -134,9 +134,9 @@ jobs:
       - name: Verify the core crates do not depend on Tauri
         working-directory: src-tauri
         run: |
-          for crate in text2create-ai text2create-ir text2create-providers text2create-store text2create-understand; do
+          for crate in text2create-ai text2create-ir text2create-providers text2create-store text2create-tools text2create-understand; do
             if cargo tree --locked -p "$crate" -e normal,build,dev --prefix none --format '{p}' | awk '{print $1}' | grep -i tauri; then
-              echo "::error::$crate must not depend on Tauri (ADR-0014, ADR-0015, ADR-0020, ADR-0022, ADR-0024)"
+              echo "::error::$crate must not depend on Tauri (ADR-0014, ADR-0015, ADR-0020, ADR-0022, ADR-0024, ADR-0028)"
               exit 1
             fi
           done

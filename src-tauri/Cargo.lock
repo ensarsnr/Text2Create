@@ -3742,6 +3742,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "text2create-tools"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "text2create-ir",
+ "text2create-tools",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "text2create-understand"
 version = "0.1.0"
 dependencies = [
