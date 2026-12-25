@@ -560,18 +560,36 @@ fn the_parameter_schema_describes_exactly_the_declared_parameters() {
 }
 
 /// A plan in the form of the Project IR, with tasks for these actions; the
-/// last task is skipped.
+/// last task is skipped. Compile tasks have valid parameters.
 fn plan(actions: &[&str]) -> Plan {
-    let tasks: Vec<Value> = actions
+    let with_params: Vec<(&str, Value)> = actions
+        .iter()
+        .map(|action| {
+            let params = if *action == "test.fake.compile" {
+                valid()
+            } else {
+                json!(null)
+            };
+            (*action, params)
+        })
+        .collect();
+    plan_with(&with_params)
+}
+
+/// A plan with tasks for these actions and parameters (`null` for none);
+/// the last task is skipped.
+fn plan_with(tasks: &[(&str, Value)]) -> Plan {
+    let count = tasks.len();
+    let tasks: Vec<Value> = tasks
         .iter()
         .enumerate()
-        .map(|(i, action)| {
-            let disposition = if i + 1 == actions.len() {
+        .map(|(i, (action, params))| {
+            let disposition = if i + 1 == count {
                 json!({ "state": "skipped", "by": "prv_01a21c90-0000-7000-8000-000000000003" })
             } else {
                 json!({ "state": "active" })
             };
-            json!({
+            let mut task = json!({
                 "id": format!("tsk_01a21c90-0000-7000-8000-00000000006{i}"),
                 "title": format!("Task {i}"),
                 "action": action,
@@ -580,7 +598,11 @@ fn plan(actions: &[&str]) -> Plan {
                 "expected_outputs": [],
                 "addresses": [],
                 "disposition": disposition,
-            })
+            });
+            if !params.is_null() {
+                task["params"] = params.clone();
+            }
+            task
         })
         .collect();
     serde_json::from_value(json!({
@@ -637,6 +659,37 @@ fn plans_with_tasks_for_unregistered_tools_fail_validation() {
     registry
         .check_plan(&plan(&["test.fake.compile", "test.fake.flash"]))
         .unwrap();
+}
+
+#[test]
+fn plans_with_task_parameters_the_tool_refuses_fail_validation() {
+    let registry = registry();
+    let problems = registry
+        .check_plan(&plan_with(&[
+            ("test.fake.compile", json!({ "sketch": "firmware/fan.ino" })),
+            (
+                "test.fake.compile",
+                json!({ "sketch": "firmware/fan.c", "board": "esp32" }),
+            ),
+            ("test.fake.compile", valid()),
+            // Skipped, so not checked.
+            ("test.fake.compile", json!(null)),
+        ]))
+        .unwrap_err();
+    let messages: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        messages,
+        [
+            "the task tsk_01a21c90-0000-7000-8000-000000000060: the parameters of \
+             test.fake.compile are invalid: /board: this parameter is required",
+            "the task tsk_01a21c90-0000-7000-8000-000000000061: test.fake.compile refused the \
+             parameters: the sketch must be a `.ino` file",
+        ]
+    );
+    assert!(matches!(
+        problems[0].error,
+        PrepareError::InvalidParams { .. }
+    ));
 }
 
 #[test]

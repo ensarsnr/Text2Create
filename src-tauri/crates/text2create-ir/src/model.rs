@@ -2,7 +2,10 @@
 //!
 //! These types define the schema. They reject unknown fields and unknown enum
 //! values. Fields of type `Option` must be present in the input (as `null` when
-//! empty), so every document contains every field.
+//! empty), so every document contains every field. The exceptions are the
+//! fields added to format v1 later, which are omitted when empty so that
+//! earlier documents stay valid: `Task::params` and `Plan::revises`
+//! (ADR-0031).
 //!
 //! Holding a [`ProjectDocument`] does not mean it is valid. Only
 //! [`crate::Project`] guarantees that all invariants hold.
@@ -17,6 +20,7 @@ use crate::ids::{
 };
 use crate::scalar::{Digest, DomainId, Kind, ProjectPath, Text, Timestamp};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 /// Value of `format.schema`.
 pub const FORMAT_SCHEMA: &str = "text2create.project-ir";
@@ -24,6 +28,10 @@ pub const FORMAT_SCHEMA: &str = "text2create.project-ir";
 pub const FORMAT_VERSION: u32 = 1;
 /// Maximum number of diagnostics in one validation result.
 pub const MAX_DIAGNOSTICS: usize = 200;
+/// Maximum number of parameters of a task.
+pub const MAX_TASK_PARAMS: usize = 32;
+/// Maximum size of a task's parameters in compact JSON.
+pub const MAX_TASK_PARAMS_BYTES: usize = 16 * 1024;
 
 /// Deserializes an `Option` field without treating a missing field as `None`.
 fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -32,6 +40,16 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(deserializer)
+}
+
+/// Deserializes an optional field that is omitted when empty: present means
+/// a value, never `null`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// `format`: identifies the document and its format version.
@@ -343,6 +361,13 @@ pub struct Plan {
     pub provenance: RecordProvenance,
     pub goal: Text<500>,
     pub status: PlanStatus,
+    /// The plan this plan is a new version of. Omitted when none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revises: Option<PlanId>,
     /// Sorted by `id`.
     pub tasks: Vec<Task>,
 }
@@ -364,6 +389,10 @@ pub struct Task {
     pub id: TaskId,
     pub title: Text<200>,
     pub action: Kind,
+    /// Parameters for the tool that performs the action, checked against
+    /// its declaration outside the IR. Omitted when empty.
+    #[serde(default, skip_serializing_if = "TaskParams::is_empty")]
+    pub params: TaskParams,
     /// Tasks in the same plan; must be acyclic.
     pub depends_on: Vec<TaskId>,
     pub inputs: Vec<RecordRef>,
@@ -371,6 +400,83 @@ pub struct Task {
     /// Confirmed requirements only.
     pub addresses: Vec<RequirementId>,
     pub disposition: TaskDisposition,
+}
+
+/// The parameters of a task: a JSON object with at most [`MAX_TASK_PARAMS`]
+/// entries named like `[a-z][a-z0-9_]*` (at most 64 bytes), without
+/// floating-point numbers, and at most [`MAX_TASK_PARAMS_BYTES`] in compact
+/// JSON. An empty object is written by omitting the field, so a present
+/// field is never empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct TaskParams(BTreeMap<String, serde_json::Value>);
+
+impl TaskParams {
+    /// Checks a JSON object as task parameters. Empty objects are allowed
+    /// here and mean no parameters.
+    pub fn new(object: serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        if object.len() > MAX_TASK_PARAMS {
+            return Err(format!("a task has at most {MAX_TASK_PARAMS} parameters"));
+        }
+        for (name, value) in &object {
+            let mut chars = name.chars();
+            let valid = name.len() <= 64
+                && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !valid {
+                return Err(format!(
+                    "invalid parameter name `{}`: expected [a-z][a-z0-9_]*, at most 64 bytes",
+                    name.chars().take(64).collect::<String>()
+                ));
+            }
+            if has_float(value) {
+                return Err(format!(
+                    "the parameter `{name}` contains a number that is not an integer"
+                ));
+            }
+        }
+        let params = Self(object.into_iter().collect());
+        let size = serde_json::to_vec(&params)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if size > MAX_TASK_PARAMS_BYTES {
+            return Err(format!(
+                "the parameters are larger than {MAX_TASK_PARAMS_BYTES} bytes"
+            ));
+        }
+        Ok(params)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The parameters as a JSON object.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::Value::Object(self.0.clone().into_iter().collect())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskParams {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let object = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        if object.is_empty() {
+            return Err(D::Error::custom(
+                "empty parameters must be omitted, not written as {}",
+            ));
+        }
+        Self::new(object).map_err(D::Error::custom)
+    }
+}
+
+fn has_float(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Number(n) => !(n.is_i64() || n.is_u64()),
+        serde_json::Value::Array(items) => items.iter().any(has_float),
+        serde_json::Value::Object(map) => map.values().any(has_float),
+        _ => false,
+    }
 }
 
 /// Whether a task is still planned. Not an execution status.

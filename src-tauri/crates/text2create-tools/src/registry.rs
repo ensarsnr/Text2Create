@@ -78,13 +78,31 @@ pub struct PreparedRun {
     pub invocation: Invocation,
 }
 
-/// A task of a plan that no registered tool can perform.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the task {task} needs the tool {}, which is not registered", action.as_str())]
+/// A task of a plan that cannot run as planned: no tool is registered for
+/// its action, or its parameters do not match the tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanProblem {
     pub task: TaskId,
     pub action: Kind,
+    /// Why a run of the task could not be prepared.
+    pub error: PrepareError,
 }
+
+impl fmt::Display for PlanProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.error {
+            PrepareError::UnknownTool { .. } => write!(
+                f,
+                "the task {} needs the tool {}, which is not registered",
+                self.task,
+                self.action.as_str()
+            ),
+            error => write!(f, "the task {}: {error}", self.task),
+        }
+    }
+}
+
+impl std::error::Error for PlanProblem {}
 
 /// The tools of the application, by identifier and version.
 #[derive(Default)]
@@ -186,18 +204,24 @@ impl Registry {
         })
     }
 
-    /// Checks that a tool is registered for the action of every active task
-    /// of a plan, and returns every task without one. Skipped and cancelled
-    /// tasks do not run and are not checked.
+    /// Checks every active task of a plan as the tool that performs it would
+    /// see it: a tool is registered for its action, its parameters match the
+    /// tool's latest declaration, and the tool prepares a run within its
+    /// permissions. Returns every task that fails. Nothing runs. Skipped and
+    /// cancelled tasks do not run and are not checked.
     pub fn check_plan(&self, plan: &Plan) -> Result<(), Vec<PlanProblem>> {
         let problems: Vec<PlanProblem> = plan
             .tasks
             .iter()
             .filter(|task| matches!(task.disposition, TaskDisposition::Active {}))
-            .filter(|task| self.latest(&task.action).is_none())
-            .map(|task| PlanProblem {
-                task: task.id,
-                action: task.action.clone(),
+            .filter_map(|task| {
+                self.prepare(&task.action, None, &task.params.to_value())
+                    .err()
+                    .map(|error| PlanProblem {
+                        task: task.id,
+                        action: task.action.clone(),
+                        error,
+                    })
             })
             .collect();
         if problems.is_empty() {
