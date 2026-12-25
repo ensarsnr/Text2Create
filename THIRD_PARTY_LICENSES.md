@@ -60,7 +60,7 @@ Snapshot date: 2026-11-28. Platform: macOS, Apple Silicon (`aarch64-apple-darwin
 | `react-dom` | 19.3.1 | MIT | npm runtime | User interface rendering |
 | `@tauri-apps/api` | 2.13.0 | Apache-2.0 OR MIT | npm runtime | Frontend-to-Rust communication |
 | `@tauri-apps/cli` | 2.13.0 | Apache-2.0 OR MIT | npm dev | Tauri build and development tooling |
-| `vite` | 8.4.1 | MIT | npm dev | Frontend dev server and bundler |
+| `vite` | 8.4.2 | MIT | npm dev | Frontend dev server and bundler |
 | `@vitejs/plugin-react` | 6.3.1 | MIT | npm dev | React support for Vite |
 | `typescript` | 6.0.3 | Apache-2.0 | npm dev | Type checking |
 | `@types/react` | 19.3.3 | MIT | npm dev | React type definitions |
