@@ -18,7 +18,7 @@ import {
   type ModelInfo,
   type ProviderInfo,
 } from "./api";
-import { TopBar } from "./TopBar";
+import { AppShell, Nav, NavItem, PageHeader } from "./AppShell";
 
 const STRUCTURED_OUTPUT: Record<ModelInfo["structured_output"], string> = {
   none: "No structured output",
@@ -55,21 +55,21 @@ export function AiSettingsScreen({ onBack }: Props) {
   const provider = settings?.providers.find((p) => p.id === providerId) ?? null;
 
   return (
-    <div className="app">
-      <TopBar>
-        <button type="button" onClick={onBack}>
-          Back to projects
-        </button>
-      </TopBar>
-      <main className="page">
-        <header className="intro">
-          <h1>AI settings</h1>
+    <AppShell
+      sidebar={
+        <Nav label="Main">
+          <NavItem icon="folder" label="Projects" onSelect={onBack} />
+          <NavItem icon="settings" label="AI settings" current onSelect={() => {}} />
+        </Nav>
+      }
+    >
+        <PageHeader eyebrow="Settings" title="AI settings">
           <p className="muted">
             Choose the AI provider and model that Text2Create uses. API keys are stored in the
             macOS Keychain and are never shown again. Local models run on this Mac and need no
             key.
           </p>
-        </header>
+        </PageHeader>
         {loadError && (
           <p role="alert" className="message error">
             {loadError}
@@ -110,8 +110,7 @@ export function AiSettingsScreen({ onBack }: Props) {
             />
           </>
         )}
-      </main>
-    </div>
+    </AppShell>
   );
 }
 

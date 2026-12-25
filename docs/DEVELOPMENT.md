@@ -4,7 +4,7 @@ This guide explains how to set up, build, run, and check Text2Create locally.
 
 ## Current State
 
-The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace that create, open, browse, and close projects through Tauri commands (#15). In the workspace, a composer extracts requirements from a project description with the chosen AI model and refines them with clarification questions (#20, #21, #22). No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
+The repository contains a minimal desktop application skeleton: a Tauri 2 shell, a React + TypeScript frontend, and a Rust core. The frontend has a project start screen and workspace, with a sidebar for navigation (#87), that create, open, browse, and close projects through Tauri commands (#15). In the workspace, a composer extracts requirements from a project description with the chosen AI model and refines them with clarification questions (#20, #21, #22). No planning or tool execution features are implemented. See [Project Status](PROJECT_STATUS.md).
 
 ## Repository Layout
 
