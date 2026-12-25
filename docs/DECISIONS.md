@@ -55,6 +55,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0030](#adr-0030-embedded-domain-firmware-builds-and-signal-mapping) | Embedded domain: firmware, builds, and signal mapping | Accepted (provisional) |
 | [ADR-0031](#adr-0031-task-parameters-plan-editing-and-plan-versions) | Task parameters, plan editing, and plan versions | Accepted (provisional) |
 | [ADR-0032](#adr-0032-application-actions-in-the-tool-registry) | Application actions in the tool registry | Accepted (provisional) |
+| [ADR-0033](#adr-0033-plan-generation) | Plan generation | Accepted (provisional) |
 
 ---
 
@@ -850,6 +851,54 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - No program tool is registered yet, so a plan that also compiles fails the plan check until #33 registers the Arduino CLI tool. The application does not use the registry yet.
 - `PreparedRun` now carries a `Run` instead of an `Invocation`.
 - No new packages; the domains crate gains a development dependency on the tools crate of this repository.
+
+## ADR-0033: Plan generation
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-25
+
+**Context:** [#24](https://github.com/ensarsnr/Text2Create/issues/24) asks Text2Create to generate a structured plan from validated requirements, stored in the Project IR for the user to review, edit, and approve. Plans may only use registered tools, cycles must be rejected, and plans that look plausible but name impossible steps are the main risk. Tasks have parameters and drafts can be edited (ADR-0031), and steps of the application are tools too (ADR-0032). Requirement extraction and clarification (ADR-0024, ADR-0025) set the pattern for AI features: a versioned prompt, a constrained schema, strict validation, and a change set attributed to the model.
+
+**Decision:**
+
+- **A `planning` module in `text2create-understand`** with a versioned prompt (`prompts/planning-v1.md`) and schema. The crate depends on `text2create-tools` to read the actions and check parameters.
+- **What is sent:**
+  - only **confirmed** requirements (`R1`, `R2`, …), because tasks may only address confirmed requirements;
+  - the records of the design and files that are not rejected (`E1`, `A1`, …), by kind and name or path;
+  - the project's name and description;
+  - the **latest version of every tool of the registry**, with its title, summary, performer, AI model use, impact, the JSON Schema of its parameters, and its outputs.
+
+  Short references keep identifiers out of the model's hands. Everything goes in the user message as a JSON document; the instructions say it is data. No request is sent without confirmed requirements or without actions.
+- **What the model answers:**
+  - `feasible`, with a `reason` when it is not;
+  - a `goal`;
+  - up to 30 `tasks`. Each task has a key, a title, one of the listed action identifiers (an `enum` in the schema), its parameters as a JSON object in a string (constrained output does not allow free-form objects), dependencies by key, inputs and addressed requirements by reference;
+  - up to 5 `limitations`: work the requirements need that no listed action performs. Limitations are shown to the user and not stored.
+- **Strict validation, all or nothing:**
+  - Texts must fit their IR types and keys must be valid temporary references.
+  - References must be ones that were sent, and a task may not depend on itself.
+  - Parameters are parsed with the strict parser and must be valid task parameters.
+  - Each task's run must be prepared by its tool (`Registry::prepare`), so the plan passes `check_plan`.
+  - Error messages name the rule and never quote the answer; for parameters, only the kinds of problems are named.
+  - Cycles and requirements that stopped being confirmed are refused by the Project IR when the change is applied.
+  - Nothing is repaired, guessed, or retried.
+- **The change set** declares the domains of the plan's actions that the project does not list yet, then adds one `draft` plan. It is applied with the model as the actor, the prompt and answer digests, and the confirmed requirements with their revisions as inputs. The model cannot approve plans; the user approves a draft (ADR-0031).
+- **The command `generate_plan`** runs the request like any AI request (cancellable, with events; ADR-0023), checks before sending and before applying that the project is open and changeable, and returns the number of tasks, the limitations, and the project, or the reason no plan can be made. The frontend may not call it yet: its permission is added to the window's capability with the screen that uses it (#29).
+
+**Alternatives considered:**
+
+- Sending proposed requirements too: tasks could not address them, and the user has not agreed to them.
+- Letting the model write plan records or IR change sets directly: identifiers, statuses, and provenance would come from the model.
+- Repairing invalid answers (dropping bad tasks or parameters): the plan would differ from what the model proposed without anyone seeing why.
+- A per-action schema for parameters (`anyOf`): providers' constrained output supports it unevenly, and the tool check validates the parameters anyway.
+
+**Validation required:** a manual evaluation with a real model, as for requirement extraction, once the plan screen exists (#29).
+
+**Consequences:**
+
+- With the built-in registry, plans can only contain `embedded.generate_firmware` tasks until program tools such as Arduino CLI (#33) are registered; the limitations tell the user what is missing.
+- Requirements can only be confirmed through change sets that the frontend cannot send yet. A screen to confirm requirements and the plan screen are needed before plans can be generated in the app.
+- No new packages.
 
 ---
 

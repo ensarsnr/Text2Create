@@ -32,6 +32,7 @@ text2create-store = { path = "crates/text2create-store" }
 text2create-ai = { path = "crates/text2create-ai" }
 text2create-providers = { path = "crates/text2create-providers" }
 text2create-understand = { path = "crates/text2create-understand" }
+text2create-tools = { path = "crates/text2create-tools" }
 
 # Provider API keys in the macOS Keychain (ADR-0021). Default features (TLS
 # options) are not needed; the generic password API is always available.

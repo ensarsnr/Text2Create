@@ -18,4 +18,10 @@ serde_json = "1.0.154"
 sha2 = { version = "0.11.2", default-features = false }
 text2create-ai = { path = "../text2create-ai" }
 text2create-ir = { path = "../text2create-ir" }
+# The actions that plans may use (ADR-0033).
+text2create-tools = { path = "../text2create-tools" }
 thiserror = "2.0.21"
+
+[dev-dependencies]
+# The plan tests apply plans with the actions of the embedded domain.
+text2create-domains = { path = "../text2create-domains" }

@@ -168,6 +168,10 @@ The automated tests of requirement extraction and clarification ([ADR-0024](DECI
 
 3. For an example with open questions, the evaluation runs one clarification round that accepts every suggested default and skips the other questions, and applies its changes. Each example prints `pass` with the number of requirements, open questions, domains, clarification changes, and tokens, or `FAIL` with the reason: an expectation that is not met (supported or not, a domain, the least number of requirements or questions), an answer that the validation refuses, or a request that failed. Record the model, the prompt version, and the result in the pull request.
 
+## Evaluating Plan Generation
+
+Plan generation ([ADR-0033](DECISIONS.md#adr-0033-plan-generation)) is tested with hand-written answers only. No screen calls it yet; a manual evaluation with a real model will be described here with the plan screen (#29).
+
 ## Testing the Project Composer
 
 The component tests of the composer (#22) replace the Rust core with a mock. After changes to the composer, extraction, or clarification, test it end to end with a real provider. Each step sends one request, which OpenAI or Google bills; requests to Ollama cost nothing.

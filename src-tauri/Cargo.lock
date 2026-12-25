@@ -3686,6 +3686,7 @@ dependencies = [
  "text2create-ir",
  "text2create-providers",
  "text2create-store",
+ "text2create-tools",
  "text2create-understand",
  "thiserror 2.0.21",
  "tokio",
@@ -3771,7 +3772,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "text2create-ai",
+ "text2create-domains",
  "text2create-ir",
+ "text2create-tools",
  "thiserror 2.0.21",
 ]
 

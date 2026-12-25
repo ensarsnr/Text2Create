@@ -78,6 +78,7 @@ pub fn run() {
             ai_requests::cancel_ai_request,
             understand::extract_requirements,
             understand::answer_questions,
+            understand::generate_plan,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");
