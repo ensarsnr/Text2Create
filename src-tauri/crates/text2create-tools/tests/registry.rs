@@ -6,9 +6,9 @@ use text2create_ir::model::Plan;
 use text2create_ir::scalar::{Kind, ProjectPath};
 use text2create_tools::fake::FakeTool;
 use text2create_tools::{
-    Arg, Hardware, Impact, Invocation, OutputKind, OutputSpec, ParamKind, ParamProblem, ParamSpec,
-    PathScope, Permissions, PlanProblem, PrepareError, RegistrationError, Registry, ToolDescriptor,
-    ToolError, json_schema,
+    AppRun, Arg, Hardware, Impact, Invocation, OutputKind, OutputSpec, ParamKind, ParamProblem,
+    ParamSpec, PathScope, Performer, Permissions, PlanProblem, PrepareError, RegistrationError,
+    Registry, Run, ToolDescriptor, ToolError, json_schema,
 };
 
 fn kind(s: &str) -> Kind {
@@ -29,6 +29,7 @@ fn compile_descriptor() -> ToolDescriptor {
         version: 1,
         title: "Compile the firmware",
         summary: "Compiles a sketch for a board and reports errors and warnings.",
+        performer: Performer::Program,
         params: vec![
             ParamSpec {
                 name: "sketch",
@@ -292,9 +293,12 @@ fn valid_parameters_prepare_a_run_with_an_argument_list() {
     assert_eq!(run.params.boolean("verbose"), Some(false));
     assert_eq!(run.params.list("defines").unwrap().len(), 2);
     assert_eq!(run.params.text("missing"), None);
-    assert_eq!(run.invocation.executable, "arduino-cli");
-    assert_eq!(run.invocation.args[2], Arg::Text("esp32".to_owned()));
-    assert_eq!(run.invocation.args[5], Arg::Path(path("firmware/fan.ino")));
+    let Run::Program(invocation) = &run.run else {
+        panic!("a program run")
+    };
+    assert_eq!(invocation.executable, "arduino-cli");
+    assert_eq!(invocation.args[2], Arg::Text("esp32".to_owned()));
+    assert_eq!(invocation.args[5], Arg::Path(path("firmware/fan.ino")));
 
     #[derive(serde::Deserialize, Debug, PartialEq)]
     struct Compile {
@@ -712,5 +716,163 @@ fn problems_are_readable() {
         error.to_string(),
         "the parameters of test.fake.compile are invalid: /x: the tool has no such parameter; \
          /sketch: this parameter is required"
+    );
+}
+
+/// An application action that writes a sketch with the AI model.
+fn generate_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        id: kind("test.fake.generate"),
+        version: 1,
+        title: "Generate the firmware",
+        summary: "Writes the sketch with the AI model.",
+        performer: Performer::Application,
+        params: vec![ParamSpec {
+            name: "sketch",
+            description: "Where to write the sketch",
+            required: true,
+            kind: ParamKind::Path,
+        }],
+        outputs: vec![],
+        permissions: Permissions {
+            write: vec![PathScope::Under(path("firmware"))],
+            ai_model: true,
+            ..Permissions::default()
+        },
+        impact: Impact::ProjectChange,
+    }
+}
+
+fn generate_run(params: &text2create_tools::ValidParams) -> Result<AppRun, ToolError> {
+    Ok(AppRun {
+        reads: vec![],
+        writes: vec![params.path("sketch").unwrap()],
+        ai_model: true,
+    })
+}
+
+#[test]
+fn application_actions_prepare_steps_of_the_application() {
+    let mut registry = registry();
+    registry
+        .register(FakeTool::application(generate_descriptor(), generate_run))
+        .unwrap();
+    let run = registry
+        .prepare(
+            &kind("test.fake.generate"),
+            None,
+            &json!({ "sketch": "firmware/fan.ino" }),
+        )
+        .unwrap();
+    assert_eq!(
+        run.run,
+        Run::Application(AppRun {
+            reads: vec![],
+            writes: vec![path("firmware/fan.ino")],
+            ai_model: true,
+        })
+    );
+    // Writing outside the declaration is refused.
+    let error = registry
+        .prepare(
+            &kind("test.fake.generate"),
+            None,
+            &json!({ "sketch": "build/fan.ino" }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "test.fake.generate prepared a run outside its declaration: it writes `build/fan.ino`, \
+         which is not declared"
+    );
+    // A plan may mix program tools and application actions.
+    registry
+        .check_plan(&plan_with(&[
+            (
+                "test.fake.generate",
+                json!({ "sketch": "firmware/fan.ino" }),
+            ),
+            ("test.fake.compile", valid()),
+            ("test.fake.compile", json!(null)),
+        ]))
+        .unwrap();
+}
+
+#[test]
+fn runs_must_match_who_performs_the_tool() {
+    let undeclared = |descriptor: ToolDescriptor, tool: FakeTool| {
+        let mut registry = Registry::new();
+        registry.register(tool).unwrap();
+        registry
+            .prepare(
+                &descriptor.id,
+                None,
+                &json!({ "sketch": "firmware/fan.ino" }),
+            )
+            .unwrap_err()
+            .to_string()
+    };
+    // An application action that returns a program run.
+    let descriptor = generate_descriptor();
+    let message = undeclared(
+        descriptor.clone(),
+        FakeTool::new(descriptor, |_| Ok(Invocation::new("arduino-cli"))),
+    );
+    assert!(
+        message.ends_with("it runs a program, but the application performs it"),
+        "{message}"
+    );
+    // An application step that uses the AI model without declaring it.
+    let mut descriptor = generate_descriptor();
+    descriptor.permissions.ai_model = false;
+    let message = undeclared(
+        descriptor.clone(),
+        FakeTool::application(descriptor, generate_run),
+    );
+    assert!(
+        message.ends_with("it uses the AI model, which is not declared"),
+        "{message}"
+    );
+    // A program tool that returns an application step.
+    let mut descriptor = compile_descriptor();
+    descriptor.params = generate_descriptor().params;
+    let message = undeclared(
+        descriptor.clone(),
+        FakeTool::application(descriptor, |_| Ok(AppRun::default())),
+    );
+    assert!(
+        message.ends_with("it is an application step, but a program performs it"),
+        "{message}"
+    );
+}
+
+#[test]
+fn declarations_match_who_performs_the_tool() {
+    let invalid = |change: fn(&mut ToolDescriptor)| {
+        let mut descriptor = generate_descriptor();
+        change(&mut descriptor);
+        match Registry::new().register(FakeTool::application(descriptor, generate_run)) {
+            Err(RegistrationError::Invalid { reason, .. }) => reason,
+            other => panic!("expected an invalid declaration, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        invalid(|d| d.permissions.executables = vec!["arduino-cli"]),
+        "an application action runs no program and uses no network host or hardware"
+    );
+    assert_eq!(
+        invalid(|d| d.permissions.network = vec!["example.com"]),
+        "an application action runs no program and uses no network host or hardware"
+    );
+    assert_eq!(
+        invalid(|d| d.performer = Performer::Program),
+        "a program tool must declare its program"
+    );
+    assert_eq!(
+        invalid(|d| {
+            d.performer = Performer::Program;
+            d.permissions.executables = vec!["arduino-cli"];
+        }),
+        "only an application action may use the AI model"
     );
 }

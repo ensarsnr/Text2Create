@@ -1,5 +1,5 @@
-//! What a tool declares about itself: its parameters, outputs, permissions,
-//! and impact.
+//! What a tool declares about itself: who performs it, its parameters,
+//! outputs, permissions, and impact.
 
 use text2create_ir::scalar::{Kind, ProjectPath};
 
@@ -22,6 +22,8 @@ pub struct ToolDescriptor {
     pub title: &'static str,
     /// One or two sentences on what the tool does, shown to the user.
     pub summary: &'static str,
+    /// Whether a program or the application performs the action.
+    pub performer: Performer,
     /// The parameters, in the order they are shown.
     pub params: Vec<ParamSpec>,
     /// What the tool produces.
@@ -30,6 +32,18 @@ pub struct ToolDescriptor {
     pub permissions: Permissions,
     /// How consequential running the tool is.
     pub impact: Impact,
+}
+
+/// Who performs a tool's action (ADR-0032).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Performer {
+    /// A program on the user's computer, such as Arduino CLI. Its runs are
+    /// [`crate::Invocation`]s.
+    Program,
+    /// Text2Create itself, such as generating firmware with the AI model.
+    /// Its runs are [`crate::AppRun`]s. It runs no program and uses no
+    /// network host or hardware other than the AI model, if it declares it.
+    Application,
 }
 
 /// How consequential running a tool is. The execution broker (#26) decides
@@ -61,6 +75,9 @@ pub struct Permissions {
     pub network: Vec<&'static str>,
     /// Hardware the tool may use.
     pub hardware: Vec<Hardware>,
+    /// Whether the tool sends project content to the AI model chosen in the
+    /// AI settings, through its provider. Only application actions may.
+    pub ai_model: bool,
 }
 
 /// Project files that a permission covers. Paths outside the project cannot
@@ -205,6 +222,25 @@ pub(crate) fn problem(descriptor: &ToolDescriptor) -> Option<String> {
         }
     }
     let permissions = &descriptor.permissions;
+    match descriptor.performer {
+        Performer::Program if permissions.executables.is_empty() => {
+            return Some("a program tool must declare its program".to_owned());
+        }
+        Performer::Program if permissions.ai_model => {
+            return Some("only an application action may use the AI model".to_owned());
+        }
+        Performer::Application
+            if !permissions.executables.is_empty()
+                || !permissions.network.is_empty()
+                || !permissions.hardware.is_empty() =>
+        {
+            return Some(
+                "an application action runs no program and uses no network host or hardware"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
     if let Some(name) = permissions
         .executables
         .iter()

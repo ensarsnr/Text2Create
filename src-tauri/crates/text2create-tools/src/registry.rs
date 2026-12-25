@@ -9,14 +9,17 @@ use text2create_ir::model::{Plan, TaskDisposition};
 use text2create_ir::scalar::Kind;
 
 use crate::descriptor::{Impact, ToolDescriptor, problem};
-use crate::invocation::{Invocation, undeclared};
+use crate::invocation::{Run, undeclared};
 use crate::params::{ParamError, ValidParams, validate};
 
-/// A tool: a typed, declared interface to an engineering program.
+/// A tool: a typed, declared interface to an engineering program, or to a
+/// step that the application performs itself (an application action,
+/// ADR-0032).
 ///
-/// A tool does not run anything. It turns validated parameters into an
-/// [`Invocation`], which the registry checks against the tool's
-/// permissions; the execution broker (#26) runs it after any approval.
+/// A tool does not run anything. It turns validated parameters into a
+/// [`Run`] (an [`crate::Invocation`] of its program, or an
+/// [`crate::AppRun`]), which the registry checks against the tool's
+/// declaration; the execution broker (#26) runs it after any approval.
 pub trait Tool: Send + Sync {
     /// The tool's declaration. It must not change while the tool exists.
     fn descriptor(&self) -> &ToolDescriptor;
@@ -24,7 +27,7 @@ pub trait Tool: Send + Sync {
     /// The run for these parameters. It is only called with parameters that
     /// match the declaration, and must not have side effects. It may refuse
     /// parameters that are valid one by one but not together.
-    fn prepare(&self, params: &ValidParams) -> Result<Invocation, ToolError>;
+    fn prepare(&self, params: &ValidParams) -> Result<Run, ToolError>;
 }
 
 /// A tool refused its parameters.
@@ -75,7 +78,8 @@ pub struct PreparedRun {
     pub version: u32,
     pub impact: Impact,
     pub params: ValidParams,
-    pub invocation: Invocation,
+    /// The program run or application step to perform.
+    pub run: Run,
 }
 
 /// A task of a plan that cannot run as planned: no tool is registered for
@@ -183,13 +187,13 @@ impl Registry {
                 problems,
             }
         })?;
-        let invocation = tool
+        let run = tool
             .prepare(&params)
             .map_err(|error| PrepareError::Refused {
                 id: id.clone(),
                 error,
             })?;
-        if let Some(reason) = undeclared(&invocation, &descriptor.permissions) {
+        if let Some(reason) = undeclared(&run, descriptor.performer, &descriptor.permissions) {
             return Err(PrepareError::Undeclared {
                 id: id.clone(),
                 reason,
@@ -200,7 +204,7 @@ impl Registry {
             version: descriptor.version,
             impact: descriptor.impact,
             params,
-            invocation,
+            run,
         })
     }
 
