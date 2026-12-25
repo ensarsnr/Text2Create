@@ -146,13 +146,29 @@ async function openFanController() {
   await screen.findByRole("heading", { level: 1, name: "Fan controller" });
 }
 
+/** The entry of a project section in the sidebar. */
+function sectionButton(section: string): HTMLButtonElement {
+  const nav = screen.getByRole("navigation", { name: "Project sections" });
+  return within(nav).getByRole<HTMLButtonElement>("button", { name: new RegExp(`^${section}`) });
+}
+
+/** Shows a section of the open project. */
+function goTo(section: string) {
+  fireEvent.click(sectionButton(section));
+}
+
+/** The list of recent projects on the start screen. */
+function recentProjects() {
+  return within(screen.getByRole("region", { name: "Recent projects" }));
+}
+
 describe("start screen", () => {
   it("loads and lists the projects with their last update", async () => {
     mockCommands({ list_projects: () => projects });
     render(<App />);
     expect(screen.getByRole("status").textContent).toBe("Loading projects…");
 
-    const entries = await screen.findAllByRole("listitem");
+    const entries = await recentProjects().findAllByRole("listitem");
     expect(entries.map((entry) => entry.querySelector(".project-entry-name")?.textContent)).toEqual([
       "Fan controller",
       "Weather station",
@@ -167,7 +183,7 @@ describe("start screen", () => {
     mockCommands({ list_projects: () => ({ projects: [], unreadable: [] }) });
     render(<App />);
     expect(await screen.findByText(/You have no projects yet/)).toBeTruthy();
-    expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+    expect(recentProjects().queryAllByRole("listitem")).toHaveLength(0);
   });
 
   it("shows a failed list and loads it again on request", async () => {
@@ -252,9 +268,15 @@ describe("creating a project", () => {
       name: "New project",
       description: null,
     });
+    // A project without requirements opens on the composer.
+    expect(sectionButton("Describe").getAttribute("aria-current")).toBe("page");
+    expect(screen.getByLabelText("What do you want to build?")).toBeTruthy();
+    goTo("Overview");
     expect(screen.getByText("No description.")).toBeTruthy();
     expect(screen.getByText("This project has no requirements yet.")).toBeTruthy();
-    expect(screen.getByText("This project has no files yet.")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Describe what you want to build" })).toBeTruthy();
+    goTo("Files");
+    expect(screen.getByText("No files yet")).toBeTruthy();
   });
 
   it("shows why the core refused to create a project", async () => {
@@ -284,13 +306,20 @@ describe("opening and closing a project", () => {
 
     expect(calls.find((call) => call.cmd === "open_project")?.args).toEqual({ id: PROJECT_ID });
     expect(screen.getByText("Controls a fan from a temperature sensor.")).toBeTruthy();
+    // The overview counts the records and the files that need attention.
+    expect(sectionButton("Requirements").textContent).toContain("1");
+    expect(sectionButton("Files").textContent).toContain("6");
+    expect(screen.getByText("4 need your attention")).toBeTruthy();
+    goTo("Requirements");
     const requirement = screen.getByRole("listitem", { name: "Measure temperature" });
     expect(within(requirement).getByText("Read the temperature every 5 seconds.")).toBeTruthy();
     expect(within(requirement).getByText("Functional")).toBeTruthy();
     expect(within(requirement).getByText("Must have")).toBeTruthy();
     expect(within(requirement).getByText("Proposed")).toBeTruthy();
     expect(within(requirement).getByText("A reading is logged every 5 seconds.")).toBeTruthy();
+    goTo("Files");
     expect(screen.getByRole("heading", { name: /Files/ }).textContent).toContain("(6)");
+    expect(screen.getByText("4 files need your attention.")).toBeTruthy();
   });
 
   it("shows why a project could not be opened", async () => {
@@ -366,13 +395,16 @@ describe("project workspace", () => {
     });
     render(<App />);
     await openFanController();
+    goTo("Describe");
     // The project has requirements, so the description is not prefilled.
     const field = screen.getByLabelText("What do you want to build?");
     expect(field).toHaveProperty("value", "");
     fireEvent.change(field, { target: { value: "Also turn on a fan." } });
     fireEvent.click(screen.getByRole("button", { name: "Find requirements" }));
 
-    expect(await screen.findByRole("listitem", { name: "Turn on the fan" })).toBeTruthy();
+    await screen.findByText(/Added 1 proposed requirement\./);
+    goTo("Requirements");
+    expect(screen.getByRole("listitem", { name: "Turn on the fan" })).toBeTruthy();
     expect(screen.queryByRole("listitem", { name: "Measure temperature" })).toBeNull();
     expect(calls.at(-1)?.args).toMatchObject({ project: PROJECT_ID, description: "Also turn on a fan." });
   });
@@ -381,6 +413,7 @@ describe("project workspace", () => {
     mockCommands({ list_projects: () => projects, open_project: () => projectView() });
     render(<App />);
     await openFanController();
+    goTo("Requirements");
     const requirement = screen.getByRole("listitem", { name: "Measure temperature" });
     const toggle = within(requirement).getByRole("button", { name: "Show technical details" });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -405,6 +438,7 @@ describe("project workspace", () => {
     expect(within(requirement).queryByText(`req_${uuid(50)}`)).toBeNull();
 
     // Artifact details include the recorded and the found digest.
+    goTo("Files");
     const changed = screen.getByRole("listitem", { name: "docs/changed.md" });
     expect(within(changed).queryByText(digest("a"))).toBeNull();
     fireEvent.click(within(changed).getByRole("button", { name: "Show technical details" }));
@@ -425,6 +459,7 @@ describe("project workspace", () => {
       unrecorded: "Not recorded",
       unreadable: "Cannot be read",
     };
+    goTo("Files");
     for (const status of STATUSES) {
       const item = screen.getByRole("listitem", { name: `docs/${status}.md` });
       expect(item.querySelector(".status-label")?.textContent).toBe(expected[status]);
@@ -447,6 +482,7 @@ describe("project workspace", () => {
     render(<App />);
     await openFanController();
 
+    goTo("Files");
     const written = screen.getByRole("listitem", { name: "docs/unchanged.md" });
     expect(written.querySelector("time")?.getAttribute("dateTime")).toBe("2026-12-01T08:05:00.000Z");
     const notProduced = screen.getByRole("listitem", { name: "docs/not_produced.md" });
@@ -455,6 +491,7 @@ describe("project workspace", () => {
     );
     const unchecked = screen.getByRole("listitem", { name: "docs/missing.md" });
     expect(unchecked.querySelector(".status-label")?.textContent).toBe("Status unknown");
+    goTo("Requirements");
     const requirement = screen.getByRole("listitem", { name: "Measure temperature" });
     expect(requirement.querySelector("time")).toBeNull();
     expect(within(requirement).getByText("Unknown")).toBeTruthy();
@@ -531,6 +568,7 @@ describe("history and rollbacks", () => {
 
   async function showHistory() {
     await openFanController();
+    goTo("History");
     fireEvent.click(screen.getByRole("button", { name: "Show history" }));
     await screen.findByRole("listitem", { name: "Change 5" });
   }
@@ -543,6 +581,7 @@ describe("history and rollbacks", () => {
     });
     render(<App />);
     await openFanController();
+    goTo("History");
     expect(calls.some((c) => c.cmd === "project_history")).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Show history" }));
     await screen.findByRole("listitem", { name: "Change 5" });
@@ -689,6 +728,7 @@ describe("history and rollbacks", () => {
     fireEvent.click(within(review).getByRole("button", { name: "Roll back" }));
     const alert = await screen.findByText(/was not rolled back/);
     expect(alert.textContent).toContain("Review it again.");
+    goTo("Files");
     expect(screen.getByRole("listitem", { name: "docs/changed.md" })).toBeTruthy();
   });
 
@@ -710,14 +750,18 @@ describe("history and rollbacks", () => {
     const banner = screen.getByRole("alert", { name: "A rollback was interrupted" });
     expect(banner.textContent).toContain("docs/changed.md: was changed by the rollback");
     expect(banner.textContent).toContain("docs/missing.md: has its recorded content");
-    expect(screen.queryByRole("button", { name: "Show history" })).toBeNull();
-    // The project cannot be changed, so the composer is not offered.
-    expect(screen.queryByRole("heading", { name: "Describe your project" })).toBeNull();
+    // The project cannot be changed, so the history and the composer are not offered.
+    expect(sectionButton("History").disabled).toBe(true);
+    expect(sectionButton("Describe").disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Describe the project" })).toBeNull();
 
     fireEvent.click(
       within(banner).getByRole("button", { name: "Return the files to their recorded content" }),
     );
-    await screen.findByRole("button", { name: "Show history" });
+    await waitFor(() => expect(sectionButton("History").disabled).toBe(false));
+    goTo("History");
+    expect(screen.getByRole("button", { name: "Show history" })).toBeTruthy();
+    goTo("Describe");
     expect(screen.getByRole("heading", { name: "Describe your project" })).toBeTruthy();
     expect(calls.at(-1)?.cmd).toBe("recover_project_rollback");
     expect(screen.queryByRole("alert", { name: "A rollback was interrupted" })).toBeNull();

@@ -98,7 +98,7 @@ describe("AI settings", () => {
     expect(save.disabled).toBe(true);
     expect(calls.map((c) => c.cmd)).toEqual(["list_projects", "ai_settings"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Back to projects" }));
+    fireEvent.click(screen.getByRole("button", { name: "Projects" }));
     await screen.findByRole("heading", { level: 1, name: "Your projects" });
   });
 

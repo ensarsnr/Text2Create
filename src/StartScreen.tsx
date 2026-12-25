@@ -10,7 +10,8 @@ import {
   type ProjectView,
 } from "./api";
 import { DateText } from "./DateText";
-import { TopBar } from "./TopBar";
+import { AppShell, Avatar, Nav, NavItem, PageHeader } from "./AppShell";
+import { Icon } from "./icons";
 
 /** Control characters other than a line break, which Rust rejects in text. */
 const CONTROL_CHARACTER = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/;
@@ -112,102 +113,170 @@ export function StartScreen({ onOpen, onSettings }: Props) {
   const empty = list.kind === "ready" && list.list.projects.length === 0;
 
   return (
-    <div className="app">
-      <TopBar>
-        <button type="button" onClick={onSettings} disabled={busy}>
-          AI settings
-        </button>
-      </TopBar>
-      <main className="page">
-        <header className="intro">
-          <h1>Your projects</h1>
-          <p className="muted">Open a project to continue, or create a new one.</p>
-        </header>
+    <AppShell
+      sidebar={
+        <>
+          <Nav label="Main">
+            <NavItem icon="folder" label="Projects" current onSelect={() => {}} />
+            <NavItem icon="settings" label="AI settings" disabled={busy} onSelect={onSettings} />
+          </Nav>
+          <p className="sidebar-note">
+            <Icon name="lock" />
+            Projects are saved in a folder on this computer.
+          </p>
+        </>
+      }
+    >
+      <PageHeader eyebrow="Workspace" title="Your projects">
+        <p className="muted">Open a project to continue, or create a new one.</p>
+      </PageHeader>
 
-        <div className={empty ? "start-grid no-projects" : "start-grid"}>
-          <section className="panel projects-panel" aria-labelledby="projects-title">
-            <h2 id="projects-title">Recent projects</h2>
-            {openError && (
+      {list.kind === "ready" && !empty && <ProjectStats list={list.list} />}
+
+      <div className={empty ? "start-grid no-projects" : "start-grid"}>
+        <section className="panel projects-panel" aria-labelledby="projects-title">
+          <h2 id="projects-title">Recent projects</h2>
+          {openError && (
+            <p role="alert" className="message error">
+              {openError}
+            </p>
+          )}
+          <ProjectListView
+            state={list}
+            busy={busy}
+            onOpen={open}
+            onRetry={() => void load()}
+          />
+        </section>
+
+        <section className="panel create-panel" aria-labelledby="new-project-title">
+          <div className="panel-heading">
+            <span className="panel-icon" aria-hidden="true">
+              <Icon name="folderPlus" />
+            </span>
+            <h2 id="new-project-title">New project</h2>
+            <p className="muted">Start with a name. The description is optional.</p>
+          </div>
+          <form
+            className="create-form"
+            noValidate
+            onSubmit={(event) => {
+              event.preventDefault();
+              void create();
+            }}
+          >
+            <div className="field">
+              <label htmlFor="project-name">Project name</label>
+              <input
+                id="project-name"
+                value={name}
+                required
+                autoComplete="off"
+                placeholder="For example, Fan controller"
+                aria-describedby="project-name-hint"
+                onChange={(event) => setName(event.currentTarget.value)}
+              />
+              <span id="project-name-hint" className="hint">
+                Required, up to {MAX_NAME_LENGTH} characters.
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor="project-description">Description (optional)</label>
+              <textarea
+                id="project-description"
+                value={description}
+                rows={4}
+                placeholder="What is this project about?"
+                aria-describedby="project-description-hint"
+                onChange={(event) => setDescription(event.currentTarget.value)}
+              />
+              <span id="project-description-hint" className="hint counter">
+                {length(description)} / {MAX_DESCRIPTION_LENGTH}
+              </span>
+            </div>
+            {formError && (
               <p role="alert" className="message error">
-                {openError}
+                {formError}
               </p>
             )}
-            <ProjectListView
-              state={list}
-              busy={busy}
-              onOpen={open}
-              onRetry={() => void load()}
-            />
-          </section>
+            <button type="submit" className="primary wide" disabled={busy}>
+              Create project
+            </button>
+          </form>
+        </section>
+      </div>
 
-          <section className="panel create-panel" aria-labelledby="new-project-title">
-            <div className="panel-heading">
-              <h2 id="new-project-title">New project</h2>
-              <p className="muted">Start with a name. The description is optional.</p>
-            </div>
-            <form
-              className="create-form"
-              noValidate
-              onSubmit={(event) => {
-                event.preventDefault();
-                void create();
-              }}
-            >
-              <div className="field">
-                <label htmlFor="project-name">Project name</label>
-                <input
-                  id="project-name"
-                  value={name}
-                  required
-                  autoComplete="off"
-                  placeholder="For example, Fan controller"
-                  aria-describedby="project-name-hint"
-                  onChange={(event) => setName(event.currentTarget.value)}
-                />
-                <span id="project-name-hint" className="hint">
-                  Required, up to {MAX_NAME_LENGTH} characters.
-                </span>
-              </div>
-              <div className="field">
-                <label htmlFor="project-description">Description (optional)</label>
-                <textarea
-                  id="project-description"
-                  value={description}
-                  rows={4}
-                  placeholder="What is this project about?"
-                  aria-describedby="project-description-hint"
-                  onChange={(event) => setDescription(event.currentTarget.value)}
-                />
-                <span id="project-description-hint" className="hint counter">
-                  {length(description)} / {MAX_DESCRIPTION_LENGTH}
-                </span>
-              </div>
-              {formError && (
-                <p role="alert" className="message error">
-                  {formError}
-                </p>
-              )}
-              <button type="submit" className="primary wide" disabled={busy}>
-                Create project
-              </button>
-            </form>
-          </section>
-        </div>
-      </main>
-    </div>
+      <Workflow />
+    </AppShell>
   );
 }
 
-/** The first letter of a name, for its avatar. */
-function initial(name: string): string {
-  return Array.from(name)[0]?.toUpperCase() ?? "?";
+/** The number of projects and the most recent update. */
+function ProjectStats({ list }: { list: ProjectList }) {
+  let latest: string | null = null;
+  for (const project of list.projects) {
+    if (latest === null || Date.parse(project.updated_at) > Date.parse(latest)) {
+      latest = project.updated_at;
+    }
+  }
+  return (
+    <dl className="stats" aria-label="Summary">
+      <div className="stat">
+        <dt>Projects</dt>
+        <dd className="stat-value">{list.projects.length}</dd>
+      </div>
+      <div className="stat">
+        <dt>Last activity</dt>
+        <dd className="stat-value stat-text">{latest ? <DateText iso={latest} /> : "None"}</dd>
+      </div>
+    </dl>
+  );
 }
 
-/** One of six avatar colors, chosen from the project identifier. */
-function avatarColor(id: string): string {
-  let hash = 0;
-  for (const character of id) hash = (hash * 31 + character.charCodeAt(0)) % 6;
-  return `avatar avatar-${hash}`;
+const STEPS: { title: string; text: string; available: boolean }[] = [
+  {
+    title: "Describe",
+    text: "Write what you want to build in your own words.",
+    available: true,
+  },
+  {
+    title: "Clarify",
+    text: "Answer the questions the AI asks about what is unclear.",
+    available: true,
+  },
+  {
+    title: "Review requirements",
+    text: "Read the requirements it found and where each one came from.",
+    available: true,
+  },
+  {
+    title: "Plan and build",
+    text: "Approve a plan and let tools create the project files.",
+    available: false,
+  },
+];
+
+/** The steps of the workflow, and which of them are available. */
+function Workflow() {
+  return (
+    <section className="panel workflow" aria-labelledby="workflow-title">
+      <h2 id="workflow-title">How Text2Create works</h2>
+      <ol className="steps">
+        {STEPS.map((step, index) => (
+          <li key={step.title} className={step.available ? "step" : "step unavailable"}>
+            <span className="step-number" aria-hidden="true">
+              {index + 1}
+            </span>
+            <span className="step-title">{step.title}</span>
+            <span className="muted small">{step.text}</span>
+            <span className={step.available ? "pill ok" : "pill neutral"}>
+              {step.available ? "Available" : "Not available yet"}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
 }
 
 function ProjectListView({
@@ -243,10 +312,7 @@ function ProjectListView({
     <>
       {projects.length === 0 ? (
         <div className="empty-state">
-          <svg className="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.38a1.5 1.5 0 0 1 1.06.44L11.5 7h8A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
-            <path d="M12 10.5v5M9.5 13h5" />
-          </svg>
+          <Icon name="folderPlus" className="empty-icon" />
           <p className="empty-title">No projects yet</p>
           <p className="muted">
             You have no projects yet. Create your first project with the New project form.
@@ -262,18 +328,14 @@ function ProjectListView({
                 disabled={busy}
                 onClick={() => onOpen(project.id)}
               >
-                <span className={avatarColor(project.id)} aria-hidden="true">
-                  {initial(project.name)}
-                </span>
+                <Avatar id={project.id} name={project.name} />
                 <span className="project-entry-text">
                   <span className="project-entry-name">{project.name}</span>
                   <span className="muted small">
                     Last updated <DateText iso={project.updated_at} />
                   </span>
                 </span>
-                <span className="chevron" aria-hidden="true">
-                  ›
-                </span>
+                <Icon name="arrow" className="chevron" />
               </button>
             </li>
           ))}
