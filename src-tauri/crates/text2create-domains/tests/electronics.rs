@@ -394,16 +394,23 @@ fn the_board_definition_is_complete_and_cites_its_sources() {
             (9, 32)
         ]
     );
-    // Every source is cited, and every note names one.
+    // Every source is official and cited, and every note names one.
     assert!(board.sources.len() >= 4);
+    const OFFICIAL: [&str; 4] = [
+        "https://docs.espressif.com/",
+        "https://github.com/espressif/",
+        "https://espressif.github.io/",
+        "https://arduino.github.io/arduino-cli/",
+    ];
     for source in &board.sources {
         assert!(
-            source.url.starts_with("https://docs.espressif.com/"),
+            OFFICIAL.iter().any(|host| source.url.starts_with(host)),
             "{}",
             source.url
         );
     }
-    for note in &board.notes {
+    let firmware_notes = [&board.firmware.arduino.note, &board.firmware.esp_idf.note];
+    for note in board.notes.iter().chain(firmware_notes) {
         assert!(
             board.sources.iter().any(|s| note.contains(&s.id)),
             "the note `{note}` cites no source"

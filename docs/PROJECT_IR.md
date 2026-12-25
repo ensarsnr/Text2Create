@@ -251,6 +251,16 @@ A domain can also check project-wide rules that span records (`check_project`, i
 
 The `electronics` domain (#30, [ADR-0029](DECISIONS.md#adr-0029-electronics-domain-and-reviewed-board-definitions)) is the first real domain, in the `text2create-domains` crate. It defines `electronics.board` (a reviewed board definition by its identifier, such as `esp32_devkit_v1`), `electronics.component` (designator, part, supply range, logic voltage, and named pins with functions), and `electronics.net` (connected pins of boards and components). Its project-wide rules reject a pin that must be driven on an input-only pin, analog signals on pins without an ADC or DAC, signals above the board's I/O voltage, supplies outside a component's range, ground connected to anything but ground, power pins not on a supply, and a pin in two nets; rejected entities are ignored. Board definitions are JSON files in the crate with their sources and a review note.
 
+The `embedded` domain (#44, [ADR-0030](DECISIONS.md#adr-0030-embedded-domain-firmware-builds-and-signal-mapping)) is in the same crate. It defines `embedded.firmware` (the `electronics.board` entity it runs on, its framework, its source artifacts, and its signals, each mapped to a board pin) and `embedded.build` (the firmware it builds and its toolchain: Arduino CLI with an FQBN and a platform version, or ESP-IDF with a target and a version), the artifact kinds `embedded.sketch` and `embedded.source`, the action kinds `embedded.generate_firmware` and `embedded.compile_firmware`, and the check kind `embedded.compile`. The two domains split their responsibilities:
+
+| Concern | `electronics` | `embedded` |
+| --- | --- | --- |
+| Boards as physical parts, components, pins and their capabilities, nets, power | Owns | References the board entity |
+| Firmware target, framework, toolchain, build configuration | — | Owns; the board definition says how toolchains name the board |
+| Which pin a firmware signal uses | Defines the pins | Owns the mapping and checks it against the board definition and the nets |
+
+Checks that span domains run in the domain that holds the reference: the embedded rules reject a firmware whose board is not an `electronics.board`, a signal on a pin the board does not define or that cannot do what the signal needs, a signal that does not match the component pins its net connects, an unsupported framework and toolchain combination, and an FQBN or ESP-IDF target that does not name the firmware's board.
+
 ## Loading Pipeline
 
 Loading is the only way to obtain a validated project. The loader never writes to the source.
@@ -416,7 +426,7 @@ Fixtures are compared byte for byte. These comparisons also detect dependency ch
 
 ## Example
 
-An excerpt of an illustrative project for the first workflow (ESP32 climate fan controller), in canonical form. Only the target board, ESP32 DevKit V1, is a confirmed choice. The sensor, its wiring, and the firmware target identifier are illustrative and remain `proposed`; the reference specification is defined in [#31](https://github.com/ensarsnr/Text2Create/issues/31). The `electronics` payload follows the electronics domain ([ADR-0029](DECISIONS.md#adr-0029-electronics-domain-and-reviewed-board-definitions)); the `embedded` domain is not designed yet (#44).
+An excerpt of an illustrative project for the first workflow (ESP32 climate fan controller), in canonical form. Only the target board, ESP32 DevKit V1, is a confirmed choice. The sensor, its wiring, and the firmware target identifier are illustrative and remain `proposed`; the reference specification is defined in [#31](https://github.com/ensarsnr/Text2Create/issues/31). The `electronics` payload follows the electronics domain ([ADR-0029](DECISIONS.md#adr-0029-electronics-domain-and-reviewed-board-definitions)); the `embedded` payload follows the embedded domain ([ADR-0030](DECISIONS.md#adr-0030-embedded-domain-firmware-builds-and-signal-mapping)).
 
 ```json
 {
@@ -511,6 +521,36 @@ An excerpt of an illustrative project for the first workflow (ESP32 climate fan 
           }
         ]
       }
+    },
+    {
+      "id": "ent_01a21c90-0000-7000-8000-000000000051",
+      "provenance": {
+        "rev": 1,
+        "created": "prv_01a21c90-0000-7000-8000-000000000003",
+        "modified": "prv_01a21c90-0000-7000-8000-000000000003"
+      },
+      "kind": "embedded.firmware",
+      "name": "Fan controller firmware",
+      "status": {
+        "state": "proposed"
+      },
+      "data": {
+        "board": "ent_01a21c90-0000-7000-8000-000000000021",
+        "framework": "arduino",
+        "sources": [],
+        "signals": [
+          {
+            "name": "I2C_SCL",
+            "pin": "GPIO22",
+            "mode": "i2c_scl"
+          },
+          {
+            "name": "I2C_SDA",
+            "pin": "GPIO21",
+            "mode": "i2c_sda"
+          }
+        ]
+      }
     }
   ]
 }
@@ -530,7 +570,7 @@ Decisions taken while specifying v1, with the alternatives that were rejected. C
 | 4 | Code location | A separate Rust crate without a Tauri dependency, as a Cargo workspace member under `src-tauri/` | A module inside the existing application crate |
 | 5 | Projects from newer IR versions | Rejected without modifying the file. Read-only viewing is out of scope for v1. | Read-only viewing in v1 |
 | 6 | Unicode normalization of text and paths | Not required and not applied in v1 (see [Scalar Types](#scalar-types)) | Requiring NFC or normalizing automatically |
-| 7 | Embedded (firmware) domain schema | Its own issue, [#44](https://github.com/ensarsnr/Text2Create/issues/44). Electronics (#30) owns boards, components, pins, nets, and power; embedded owns firmware targets, toolchains, build configuration, and the mapping of firmware signals to pins. | Including it in #30 |
+| 7 | Embedded (firmware) domain schema | Its own issue, [#44](https://github.com/ensarsnr/Text2Create/issues/44). Electronics (#30) owns boards, components, pins, nets, and power; embedded owns firmware targets, toolchains, build configuration, and the mapping of firmware signals to pins, which it checks against the electronics design ([ADR-0030](DECISIONS.md#adr-0030-embedded-domain-firmware-builds-and-signal-mapping)). | Including it in #30 |
 | 8 | Error locations | JSON Pointers, recorded only after a parse has failed ([ADR-0016](DECISIONS.md#adr-0016-project-ir-error-locations-and-versioned-migrations)) | Line and column only; a JSON Schema validator |
 | 9 | Migration of older documents | On the JSON value, recorded as `system` provenance per step, then fully revalidated | Keeping Rust types for every old version; migrating without provenance |
 

@@ -49,6 +49,23 @@
     { "gpio": 2, "label": "D2", "input_only": false, "adc": "ADC2_CH2", "dac": false, "touch": 2, "strapping": true, "reserved": null },
     { "gpio": 15, "label": "D15", "input_only": false, "adc": "ADC2_CH3", "dac": false, "touch": 3, "strapping": true, "reserved": "JTAG (MTDO), usually used for inline debugging" }
   ],
+  "firmware": {
+    "arduino": {
+      "platform": "esp32:esp32",
+      "board": "esp32doit-devkit-v1",
+      "options": {
+        "DebugLevel": ["debug", "error", "info", "none", "verbose", "warn"],
+        "EraseFlash": ["all", "none"],
+        "FlashFreq": ["40", "80"],
+        "UploadSpeed": ["115200", "230400", "921600"]
+      },
+      "note": "The board `DOIT ESP32 DEVKIT V1` of the Arduino core for ESP32 4.0.0, platform `esp32:esp32`, and its board options (sources arduino-esp32-boards, arduino-esp32-package-index)."
+    },
+    "esp_idf": {
+      "target": "esp32",
+      "note": "The ESP-IDF target of the ESP32 chip, as `idf.py set-target` names it (source esp-idf-idf-py)."
+    }
+  },
   "notes": [
     "GPIO34 to GPIO39 can only be inputs and have no pull-up or pull-down resistors (source esp-idf-gpio).",
     "ADC2 channels cannot be used while Wi-Fi is used (source esp-idf-gpio).",
@@ -86,10 +103,34 @@
       "title": "ESP32-DevKitC V4 User Guide, Header Block (Espressif's own board with the same chip)",
       "url": "https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32/esp32-devkitc/user_guide.html",
       "covers": "Pin functions as Espressif documents them on a board (EN, VP, VN, touch channels 8 and 9 on GPIO33 and GPIO32), flash pins, GPIO16 and GPIO17"
+    },
+    {
+      "id": "arduino-esp32-boards",
+      "title": "Arduino core for ESP32 4.0.0, boards.txt, board esp32doit-devkit-v1",
+      "url": "https://github.com/espressif/arduino-esp32/blob/4.0.0/boards.txt",
+      "covers": "The board identifier esp32doit-devkit-v1 (DOIT ESP32 DEVKIT V1), its build target esp32, and its board options FlashFreq, UploadSpeed, DebugLevel, and EraseFlash with their values"
+    },
+    {
+      "id": "arduino-esp32-package-index",
+      "title": "Arduino core for ESP32, Boards Manager package index (stable), and release 4.0.0",
+      "url": "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+      "covers": "The packager esp32 and the architecture esp32 (platform esp32:esp32), and the platform version 4.0.0, released on 2026-11-19 and based on ESP-IDF v6.1.1 (https://github.com/espressif/arduino-esp32/releases/tag/4.0.0)"
+    },
+    {
+      "id": "arduino-cli-fqbn",
+      "title": "Arduino CLI 1.6 documentation, Platform specification, build.fqbn",
+      "url": "https://arduino.github.io/arduino-cli/1.6/platform-specification/",
+      "covers": "The FQBN format VENDOR:ARCHITECTURE:BOARD_ID[:MENU_ID=OPTION_ID[,MENU2_ID=OPTION_ID ...]]"
+    },
+    {
+      "id": "esp-idf-idf-py",
+      "title": "ESP-IDF Programming Guide v6.1.1, IDF Frontend - idf.py, Select the Target Chip",
+      "url": "https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/tools/idf-py.html",
+      "covers": "The target name esp32 and idf.py set-target <target>; ESP-IDF v6.1.1 was released on 2026-11-16 (https://github.com/espressif/esp-idf/releases/tag/v6.1.1)"
     }
   ],
   "review": {
-    "verified": "The functions of every GPIO (input-only, ADC and DAC channels, touch channels, strapping, flash, UART0, and JTAG use) and the 3.3 V supply, against the Espressif sources above on 2026-12-25.",
-    "unverified": "Which GPIOs the DOIT board breaks out, their silkscreen labels, and the VIN voltage. DOIT publishes no pinout for this board that could be found; the header list follows the labels printed on the 30-pin board. Check it against the physical board before wiring."
+    "verified": "The functions of every GPIO (input-only, ADC and DAC channels, touch channels, strapping, flash, UART0, and JTAG use) and the 3.3 V supply, against the Espressif sources above on 2026-12-25. The Arduino board identifier, the platform, its version, the board options, and the ESP-IDF target, against the Arduino core for ESP32 4.0.0 and the ESP-IDF v6.1.1 documentation on 2026-12-25.",
+    "unverified": "Which GPIOs the DOIT board breaks out, their silkscreen labels, and the VIN voltage. DOIT publishes no pinout for this board that could be found; the header list follows the labels printed on the 30-pin board. Check it against the physical board before wiring. That the Arduino board `esp32doit-devkit-v1` is the same board as the physical one (#31)."
   }
 }

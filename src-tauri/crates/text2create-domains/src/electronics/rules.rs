@@ -238,7 +238,7 @@ fn check_net(
             let what = format!(
                 "the pin `{pin_name}` of {} ({})",
                 component.designator.as_str(),
-                function_name(*function)
+                function.label()
             );
             let problem = match board_pin {
                 BoardPin::Gpio(gpio) if function.needs_driver() && gpio.input_only => {
@@ -300,22 +300,5 @@ fn describe(parts: &BTreeMap<EntityId, Part>, entity: EntityId) -> String {
         Some(Part::Board(definition)) => definition.name.clone(),
         Some(Part::Component(component)) => component.designator.as_str().to_owned(),
         None => entity.to_string(),
-    }
-}
-
-fn function_name(function: PinFunction) -> &'static str {
-    match function {
-        PinFunction::PowerIn => "power input",
-        PinFunction::Ground => "ground",
-        PinFunction::DigitalIn => "digital input",
-        PinFunction::DigitalOut => "digital output",
-        PinFunction::Bidirectional => "bidirectional",
-        PinFunction::AnalogIn => "analog input",
-        PinFunction::AnalogOut => "analog output",
-        PinFunction::PwmIn => "PWM input",
-        PinFunction::I2cSda => "I2C data",
-        PinFunction::I2cScl => "I2C clock",
-        PinFunction::UartRx => "serial input",
-        PinFunction::UartTx => "serial output",
     }
 }

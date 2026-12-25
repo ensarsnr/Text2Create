@@ -4,6 +4,7 @@
 //! and what was and was not verified against them. Projects refer to a
 //! definition by its identifier; its pins are not copied into projects.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -34,6 +35,8 @@ pub struct BoardDefinition {
     pub other_pins: Vec<OtherPin>,
     /// The GPIOs on the board's headers.
     pub gpios: Vec<Gpio>,
+    /// How firmware tools identify the board.
+    pub firmware: FirmwareIds,
     /// Facts about the pins, with their sources.
     pub notes: Vec<String>,
     pub sources: Vec<Source>,
@@ -81,6 +84,36 @@ impl Gpio {
     pub fn name(&self) -> String {
         format!("GPIO{}", self.gpio)
     }
+}
+
+/// How firmware tools identify a board (used by the `embedded` domain).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirmwareIds {
+    pub arduino: ArduinoBoard,
+    pub esp_idf: EspIdfTarget,
+}
+
+/// The board in the Arduino core: its FQBN is `<platform>:<board>`, followed
+/// by board options.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArduinoBoard {
+    /// The platform, `<vendor>:<architecture>`, such as `esp32:esp32`.
+    pub platform: String,
+    /// The board identifier in the platform, such as `esp32doit-devkit-v1`.
+    pub board: String,
+    /// The board options that builds may set, by menu, with their values.
+    pub options: BTreeMap<String, Vec<String>>,
+    pub note: String,
+}
+
+/// The chip target of ESP-IDF, such as `esp32`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EspIdfTarget {
+    pub target: String,
+    pub note: String,
 }
 
 #[derive(Debug, Deserialize)]
