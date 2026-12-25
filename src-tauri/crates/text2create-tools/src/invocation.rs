@@ -1,9 +1,10 @@
-//! What a tool would run: one program with an argument list, and the files,
-//! hosts, and hardware it uses. Nothing here runs anything.
+//! What a tool would run: one program with an argument list, or a step of
+//! the application, and the files, hosts, and hardware it uses. Nothing here
+//! runs anything.
 
 use text2create_ir::scalar::ProjectPath;
 
-use crate::descriptor::{Hardware, Permissions, valid_host};
+use crate::descriptor::{Hardware, Performer, Permissions, valid_host};
 use crate::params::MAX_TEXT_BYTES;
 
 /// The most arguments of one invocation.
@@ -44,6 +45,38 @@ impl Invocation {
     }
 }
 
+/// A step that Text2Create performs itself for an application action
+/// (ADR-0032), such as generating a sketch with the AI model. The step is
+/// identified by the tool's action; this records what it touches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppRun {
+    /// Project files the step reads.
+    pub reads: Vec<ProjectPath>,
+    /// Project files the step creates, changes, or removes.
+    pub writes: Vec<ProjectPath>,
+    /// Whether the step sends project content to the AI model.
+    pub ai_model: bool,
+}
+
+/// A prepared run of a tool: a program or an application step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Run {
+    Program(Invocation),
+    Application(AppRun),
+}
+
+impl From<Invocation> for Run {
+    fn from(invocation: Invocation) -> Self {
+        Self::Program(invocation)
+    }
+}
+
+impl From<AppRun> for Run {
+    fn from(run: AppRun) -> Self {
+        Self::Application(run)
+    }
+}
+
 /// One argument of a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Arg {
@@ -54,9 +87,54 @@ pub enum Arg {
     Path(ProjectPath),
 }
 
-/// The first part of an invocation that its tool did not declare, or that
-/// is invalid, or `None` if it is within the permissions.
-pub(crate) fn undeclared(invocation: &Invocation, permissions: &Permissions) -> Option<String> {
+/// The first part of a run that its tool did not declare, or that is
+/// invalid, or `None` if it is within the permissions and matches who
+/// performs the tool.
+pub(crate) fn undeclared(
+    run: &Run,
+    performer: Performer,
+    permissions: &Permissions,
+) -> Option<String> {
+    match (run, performer) {
+        (Run::Program(invocation), Performer::Program) => {
+            undeclared_invocation(invocation, permissions)
+        }
+        (Run::Application(run), Performer::Application) => {
+            if run.ai_model && !permissions.ai_model {
+                return Some("it uses the AI model, which is not declared".to_owned());
+            }
+            undeclared_files(&run.reads, &run.writes, permissions)
+        }
+        (Run::Program(_), Performer::Application) => {
+            Some("it runs a program, but the application performs it".to_owned())
+        }
+        (Run::Application(_), Performer::Program) => {
+            Some("it is an application step, but a program performs it".to_owned())
+        }
+    }
+}
+
+fn undeclared_files(
+    reads: &[ProjectPath],
+    writes: &[ProjectPath],
+    permissions: &Permissions,
+) -> Option<String> {
+    if let Some(path) = reads
+        .iter()
+        .find(|p| !permissions.read.iter().any(|scope| scope.covers(p)))
+    {
+        return Some(format!(
+            "it reads `{}`, which is not declared",
+            path.as_str()
+        ));
+    }
+    writes
+        .iter()
+        .find(|p| !permissions.write.iter().any(|scope| scope.covers(p)))
+        .map(|path| format!("it writes `{}`, which is not declared", path.as_str()))
+}
+
+fn undeclared_invocation(invocation: &Invocation, permissions: &Permissions) -> Option<String> {
     if !permissions.executables.contains(&invocation.executable) {
         return Some(format!(
             "it runs `{}`, which is not declared",
@@ -84,25 +162,8 @@ pub(crate) fn undeclared(invocation: &Invocation, permissions: &Permissions) -> 
             }
         }
     }
-    if let Some(path) = invocation
-        .reads
-        .iter()
-        .find(|p| !permissions.read.iter().any(|scope| scope.covers(p)))
-    {
-        return Some(format!(
-            "it reads `{}`, which is not declared",
-            path.as_str()
-        ));
-    }
-    if let Some(path) = invocation
-        .writes
-        .iter()
-        .find(|p| !permissions.write.iter().any(|scope| scope.covers(p)))
-    {
-        return Some(format!(
-            "it writes `{}`, which is not declared",
-            path.as_str()
-        ));
+    if let Some(problem) = undeclared_files(&invocation.reads, &invocation.writes, permissions) {
+        return Some(problem);
     }
     if let Some(host) = invocation
         .network

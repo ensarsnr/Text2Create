@@ -54,6 +54,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0029](#adr-0029-electronics-domain-and-reviewed-board-definitions) | Electronics domain and reviewed board definitions | Accepted (provisional) |
 | [ADR-0030](#adr-0030-embedded-domain-firmware-builds-and-signal-mapping) | Embedded domain: firmware, builds, and signal mapping | Accepted (provisional) |
 | [ADR-0031](#adr-0031-task-parameters-plan-editing-and-plan-versions) | Task parameters, plan editing, and plan versions | Accepted (provisional) |
+| [ADR-0032](#adr-0032-application-actions-in-the-tool-registry) | Application actions in the tool registry | Accepted (provisional) |
 
 ---
 
@@ -818,6 +819,37 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - A plan passes the plan check only when every active task has a registered tool; with no tools registered in the application, no plan passes yet. Actions that are not programs need a decision before plan generation.
 - Plans do not pin a tool version; the check uses the latest version.
 - No new packages.
+
+## ADR-0032: Application actions in the tool registry
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-25
+
+**Context:** Plans for the first workflow contain steps that are programs, such as compiling with Arduino CLI (#33), and steps that Text2Create performs itself, such as generating the firmware with the AI model (#34). The tool registry (ADR-0028) only knows tools that prepare one program run, and the plan check (ADR-0031) requires a registered tool with valid parameters for every active task, so steps of the application could not appear in a valid plan. On 2026-12-25 the maintainer chose to declare them in the same registry, as application actions, rather than keep them out of plans or postpone the decision.
+
+**Decision:**
+
+- **A tool declares who performs it:** `performer` is `Program` or `Application`. Both have the same identifier (an action kind), version, title, summary, typed parameters, outputs, permissions, and impact, so plans, the plan check, the parameters' JSON Schema for models, and the broker treat them alike.
+- **A new permission, `ai_model`:** the tool sends project content to the AI model chosen in the AI settings, through its provider and with the stored key (ADR-0021, ADR-0023). Only application actions may declare it. It does not raise the least impact by itself, because the user chose the provider and the model; the broker (#26) shows it with the run.
+- **Consistent declarations:** a program tool declares at least one program and never `ai_model`; an application action declares no program, network host, or hardware. The registry refuses other declarations.
+- **Runs:** `Tool::prepare` returns a `Run`: an `Invocation` of the tool's program (unchanged), or an `AppRun` with the project files the step reads and writes and whether it uses the AI model. The registry refuses a run that does not match the performer, uses the AI model without declaring it, or touches files outside the permissions. Nothing runs.
+- **Built-in tools** are registered by `builtin::registry()` in the tools crate. The first is `embedded.generate_firmware` (version 1): an application action with one parameter, `sketch`, which must be `firmware/<name>/<name>.ino` (Arduino requires a sketch's main file to be named after its folder). Its output is an `embedded.sketch` artifact. It writes under `firmware/` and uses the AI model, with impact `ProjectChange`. Generating the sketch is #34; this only declares the action and prepares its steps. A test in the domains crate checks that every built-in tool performs an action kind, and outputs artifact kinds, that a domain declares.
+
+**Alternatives considered:**
+
+- Keeping steps of the application out of plans: the plan would not show the whole work, and its approval would not cover the generation.
+- A separate registry of application actions: two lookups, two plan checks, and two declaration formats for the same purpose.
+- An application step as a program run of Text2Create itself: it would need a command-line entry point, and the files and model use would be hidden behind it.
+- Treating AI model use as consequential: every generation would need an approval of its own, although the user chose the provider and the generated files can be restored from the history.
+
+**Validation required:** none; #34 implements the generation and #26 decides how runs of application actions are approved.
+
+**Consequences:**
+
+- Plans can mix program tools and application actions; a plan with a `generate_firmware` task passes the plan check when its parameters are valid.
+- No program tool is registered yet, so a plan that also compiles fails the plan check until #33 registers the Arduino CLI tool. The application does not use the registry yet.
+- `PreparedRun` now carries a `Run` instead of an `Invocation`.
+- No new packages; the domains crate gains a development dependency on the tools crate of this repository.
 
 ---
 

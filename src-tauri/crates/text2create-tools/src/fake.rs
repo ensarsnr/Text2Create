@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use crate::descriptor::ToolDescriptor;
-use crate::invocation::Invocation;
+use crate::invocation::{AppRun, Invocation, Run};
 use crate::params::ValidParams;
 use crate::registry::{Tool, ToolError};
 
-type Prepare = dyn Fn(&ValidParams) -> Result<Invocation, ToolError> + Send + Sync;
+type Prepare = dyn Fn(&ValidParams) -> Result<Run, ToolError> + Send + Sync;
 
 /// A tool with a given declaration whose runs come from a function.
 #[derive(Clone)]
@@ -18,14 +18,25 @@ pub struct FakeTool {
 }
 
 impl FakeTool {
-    /// A tool that prepares its runs with `prepare`.
+    /// A program tool that prepares its runs with `prepare`.
     pub fn new(
         descriptor: ToolDescriptor,
         prepare: impl Fn(&ValidParams) -> Result<Invocation, ToolError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             descriptor,
-            prepare: Arc::new(prepare),
+            prepare: Arc::new(move |params| prepare(params).map(Run::from)),
+        }
+    }
+
+    /// An application action that prepares its steps with `prepare`.
+    pub fn application(
+        descriptor: ToolDescriptor,
+        prepare: impl Fn(&ValidParams) -> Result<AppRun, ToolError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            descriptor,
+            prepare: Arc::new(move |params| prepare(params).map(Run::from)),
         }
     }
 }
@@ -43,7 +54,7 @@ impl Tool for FakeTool {
         &self.descriptor
     }
 
-    fn prepare(&self, params: &ValidParams) -> Result<Invocation, ToolError> {
+    fn prepare(&self, params: &ValidParams) -> Result<Run, ToolError> {
         (self.prepare)(params)
     }
 }
