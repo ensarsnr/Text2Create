@@ -12,6 +12,7 @@ import type {
   ArtifactCheck,
   ArtifactStatus,
   History,
+  Plan,
   ProjectList,
   ProjectView,
   ProvenanceRecord,
@@ -116,6 +117,7 @@ function projectView(): ProjectView {
         },
       ],
       artifacts,
+      plans: [],
     },
     artifacts: checks,
     interrupted_rollback: null,
@@ -796,5 +798,262 @@ describe("history and rollbacks", () => {
     expect(text).toContain("close the project and open it again");
     fireEvent.click(recover);
     expect(calls.some((c) => c.cmd === "recover_project_rollback")).toBe(false);
+  });
+});
+
+const REQUIREMENT_ID = `req_${uuid(50)}`;
+const PLAN_ID = `pln_${uuid(60)}`;
+const MODEL = `prv_${uuid(13)}`;
+
+/** The project with its requirement confirmed, and the plans given. */
+function confirmedView(plans: Plan[] = []): ProjectView {
+  const view = projectView();
+  const [requirement] = view.document.requirements;
+  return {
+    ...view,
+    document: {
+      ...view.document,
+      provenance: [
+        ...provenance,
+        {
+          id: MODEL,
+          at: "2026-12-02T10:00:00.000Z",
+          actor: { type: "model", provider: "openai", model: "gpt-test" },
+          activity: { type: "interpretation" },
+        },
+      ],
+      requirements: [
+        { ...requirement, provenance: { ...requirement.provenance, rev: 3 }, status: { state: "confirmed", by: EDITED } },
+      ],
+      plans,
+    },
+  };
+}
+
+function draftPlan(status: Plan["status"] = { state: "draft" }): Plan {
+  return {
+    id: PLAN_ID,
+    provenance: { rev: 1, created: MODEL, modified: MODEL },
+    goal: "Write the fan firmware.",
+    status,
+    tasks: [
+      {
+        id: `tsk_${uuid(61)}`,
+        title: "Write the sketch",
+        action: "embedded.generate_firmware",
+        params: { sketch: "firmware/fan/fan.ino" },
+        depends_on: [],
+        inputs: [],
+        expected_outputs: [],
+        addresses: [REQUIREMENT_ID],
+        disposition: { state: "active" },
+      },
+      {
+        id: `tsk_${uuid(62)}`,
+        title: "Write the display code",
+        action: "embedded.generate_firmware",
+        params: { sketch: "firmware/display/display.ino" },
+        depends_on: [`tsk_${uuid(61)}`],
+        inputs: [],
+        expected_outputs: [],
+        addresses: [],
+        disposition: { state: "active" },
+      },
+    ],
+  };
+}
+
+describe("requirement decisions and plans", () => {
+  it("confirms and rejects requirements with the revision the user saw", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      decide_requirement: () => confirmedView(),
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Requirements");
+    const item = screen.getByRole("listitem", { name: "Measure temperature" });
+    expect(within(item).getByRole("button", { name: "Reject" })).toBeTruthy();
+    fireEvent.click(within(item).getByRole("button", { name: "Confirm" }));
+
+    const confirmed = await screen.findByText("Confirmed");
+    expect(confirmed).toBeTruthy();
+    expect(calls.find((call) => call.cmd === "decide_requirement")?.args).toEqual({
+      project: PROJECT_ID,
+      requirement: REQUIREMENT_ID,
+      rev: 2,
+      decision: "confirm",
+    });
+    const updated = screen.getByRole("listitem", { name: "Measure temperature" });
+    expect(within(updated).queryByRole("button", { name: "Confirm" })).toBeNull();
+    expect(within(updated).getByRole("button", { name: "Reject" })).toBeTruthy();
+  });
+
+  it("shows why a decision was not saved", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      open_project: () => projectView(),
+      decide_requirement: () => {
+        throw "The requirement changed after it was shown. Review it again.";
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Requirements");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The decision was not saved. The requirement changed after it was shown. Review it again.",
+    );
+    expect(screen.getByText("Proposed")).toBeTruthy();
+  });
+
+  it("asks for confirmed requirements before a plan can be generated", async () => {
+    const calls = mockCommands({ list_projects: () => projects, open_project: () => projectView() });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    expect(screen.getByText(/Confirm at least one requirement first/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Generate a plan" })).toHaveProperty("disabled", true);
+    expect(screen.getByText("No plans yet")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show requirements" }));
+    expect(screen.getByRole("heading", { level: 2, name: /Requirements/ })).toBeTruthy();
+    expect(calls.some((call) => call.cmd === "generate_plan")).toBe(false);
+  });
+
+  it("generates a draft plan and shows its tasks, parameters, and limitations", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => confirmedView(),
+      generate_plan: () => ({
+        outcome: "planned",
+        tasks: 2,
+        limitations: ["Nothing compiles the firmware yet."],
+        project: confirmedView([draftPlan()]),
+      }),
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    expect(screen.getByText("1 confirmed requirement will be sent to the AI model.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Generate a plan" }));
+
+    expect(await screen.findByText("A draft plan with 2 tasks was added. Review it below.")).toBeTruthy();
+    expect(screen.getByText("Nothing compiles the firmware yet.")).toBeTruthy();
+    const call = calls.find((c) => c.cmd === "generate_plan");
+    expect((call?.args as { project: string }).project).toBe(PROJECT_ID);
+
+    const plan = screen.getByRole("listitem", { name: "Write the fan firmware." });
+    expect(within(plan).getByText("Draft")).toBeTruthy();
+    expect(within(plan).getByText("Write the sketch")).toBeTruthy();
+    expect(within(plan).getByText("firmware/fan/fan.ino")).toBeTruthy();
+    expect(within(plan).getByText("After: Write the sketch")).toBeTruthy();
+    expect(within(plan).getByText("For: Measure temperature")).toBeTruthy();
+    expect(within(plan).getAllByText("Write the firmware with the AI model")).toHaveLength(2);
+    expect(within(plan).getByText(/Made by Model \(openai \/ gpt-test\)/)).toBeTruthy();
+  });
+
+  it("explains an infeasible plan and a failed generation without changing the project", async () => {
+    let fail = false;
+    mockCommands({
+      list_projects: () => projects,
+      open_project: () => confirmedView(),
+      generate_plan: () => {
+        if (fail) {
+          throw {
+            kind: "invalid_output",
+            message: "The model's plan cannot be used: task 1: the action is not an available action.",
+            retryable: false,
+            retry_after_seconds: null,
+          };
+        }
+        return { outcome: "infeasible", reason: "No action can measure temperature.", limitations: [] };
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(screen.getByRole("button", { name: "Generate a plan" }));
+    expect(await screen.findByText("No action can measure temperature.")).toBeTruthy();
+    expect(screen.getByText(/No plan can be made with the actions available now/)).toBeTruthy();
+
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: "Generate a plan" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The model's plan cannot be used: task 1: the action is not an available action. Nothing was changed.",
+    );
+    expect(screen.getByText("No plans yet")).toBeTruthy();
+  });
+
+  it("approves a draft only after the user confirms", async () => {
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => confirmedView([draftPlan()]),
+      decide_plan: () => confirmedView([draftPlan({ state: "approved", by: EDITED })]),
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(screen.getByRole("button", { name: "Approve plan" }));
+    const confirm = screen.getByRole("group", { name: "Approve the plan" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Keep as draft" }));
+    expect(calls.some((call) => call.cmd === "decide_plan")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve plan" }));
+    fireEvent.click(within(screen.getByRole("group", { name: "Approve the plan" })).getByRole("button", { name: "Approve" }));
+    expect(await screen.findByText(/This plan is approved and can no longer change/)).toBeTruthy();
+    expect(calls.find((call) => call.cmd === "decide_plan")?.args).toEqual({
+      project: PROJECT_ID,
+      plan: PLAN_ID,
+      rev: 1,
+      decision: "approve",
+    });
+    expect(screen.queryByRole("button", { name: "Approve plan" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Archive" })).toBeTruthy();
+  });
+
+  it("shows why a plan cannot be approved", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      open_project: () => confirmedView([draftPlan()]),
+      decide_plan: () => {
+        throw "The plan cannot be approved: task tsk_x (embedded.generate_firmware): the parameters are not valid.";
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(screen.getByRole("button", { name: "Approve plan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("The plan cannot be approved");
+    expect(screen.getByText("Draft")).toBeTruthy();
+  });
+
+  it("suggests the next step from the requirements and plans", async () => {
+    // Without files that need attention, which come first.
+    const withoutFiles = (v: ProjectView): ProjectView => ({
+      ...v,
+      document: { ...v.document, artifacts: [] },
+      artifacts: [],
+    });
+    let view = projectView();
+    mockCommands({ list_projects: () => projects, open_project: () => withoutFiles(view) });
+    render(<App />);
+    await openFanController();
+    expect(screen.getByRole("heading", { level: 2, name: "Review the requirements" })).toBeTruthy();
+    cleanup();
+
+    view = confirmedView();
+    render(<App />);
+    await openFanController();
+    expect(screen.getByRole("heading", { level: 2, name: "Make a plan" })).toBeTruthy();
+    cleanup();
+
+    view = confirmedView([draftPlan()]);
+    render(<App />);
+    await openFanController();
+    expect(screen.getByRole("heading", { level: 2, name: "Review the draft plan" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Show plan/ }));
+    expect(screen.getByRole("listitem", { name: "Write the fan firmware." })).toBeTruthy();
   });
 });

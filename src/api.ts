@@ -75,6 +75,44 @@ export interface Artifact {
   content: ContentRecord | null;
 }
 
+export type PlanStatus =
+  | { state: "draft" }
+  | { state: "approved"; by: string }
+  | { state: "archived"; by: string };
+
+export type TaskDisposition =
+  | { state: "active" }
+  | { state: "skipped"; by: string }
+  | { state: "cancelled"; by: string };
+
+export interface Task {
+  id: string;
+  title: string;
+  /** The action kind, such as `embedded.generate_firmware`. */
+  action: string;
+  /** The parameters for the tool; omitted when there are none. */
+  params?: Record<string, unknown>;
+  /** Tasks of the same plan that must be done first. */
+  depends_on: string[];
+  /** Identifiers of the records the task reads. */
+  inputs: string[];
+  expected_outputs: string[];
+  /** Confirmed requirements the task works towards. */
+  addresses: string[];
+  disposition: TaskDisposition;
+}
+
+/** A plan (ADR-0031). Only a draft can change; approving it fixes it. */
+export interface Plan {
+  id: string;
+  provenance: RecordProvenance;
+  goal: string;
+  status: PlanStatus;
+  /** The plan this plan is a new version of. */
+  revises?: string;
+  tasks: Task[];
+}
+
 /** The parts of a Project IR document that the frontend shows. */
 export interface ProjectDocument {
   project: {
@@ -86,6 +124,7 @@ export interface ProjectDocument {
   provenance: ProvenanceRecord[];
   requirements: Requirement[];
   artifacts: Artifact[];
+  plans: Plan[];
 }
 
 export type ArtifactStatus =
@@ -199,6 +238,41 @@ export function createProject(
 
 export function openProject(id: string): Promise<ProjectView> {
   return invoke<ProjectView>("open_project", { id });
+}
+
+/**
+ * Confirms or rejects a requirement of the open project `project`. `rev` is
+ * the revision the user saw; the core refuses the decision if the
+ * requirement changed since.
+ */
+export function decideRequirement(
+  project: string,
+  requirement: Requirement,
+  decision: "confirm" | "reject",
+): Promise<ProjectView> {
+  return invoke<ProjectView>("decide_requirement", {
+    project,
+    requirement: requirement.id,
+    rev: requirement.provenance.rev,
+    decision,
+  });
+}
+
+/**
+ * Approves or archives a plan of the open project `project`. The core
+ * approves a plan only if every task passes the check of its tool.
+ */
+export function decidePlan(
+  project: string,
+  plan: Plan,
+  decision: "approve" | "archive",
+): Promise<ProjectView> {
+  return invoke<ProjectView>("decide_plan", {
+    project,
+    plan: plan.id,
+    rev: plan.provenance.rev,
+    decision,
+  });
 }
 
 export function closeProject(): Promise<void> {
@@ -498,6 +572,40 @@ export function answerQuestions(
 ): Promise<Clarification> {
   const events = new Channel<AiEvent>(onEvent);
   return invoke<Clarification>("answer_questions", { id, project, replies, finish, events });
+}
+
+// Plan generation (#24, ADR-0033). The core sends the confirmed requirements
+// and the available actions to the chosen model and adds the plan it
+// proposes as a draft, which the user reviews and approves.
+
+export type PlanGeneration =
+  | {
+      outcome: "planned";
+      /** The number of tasks of the new draft plan. */
+      tasks: number;
+      /** Work the requirements need that no available action does yet. */
+      limitations: string[];
+      project: ProjectView;
+    }
+  | {
+      /** No plan can be made with the available actions; nothing was added. */
+      outcome: "infeasible";
+      reason: string;
+      limitations: string[];
+    };
+
+/**
+ * Generates a draft plan for the confirmed requirements of the open project
+ * `project`. Rejects with an `AiFailure`; its kind is `invalid_request` when
+ * the project has no confirmed requirements.
+ */
+export function generatePlan(
+  id: string,
+  project: string,
+  onEvent: (event: AiEvent) => void,
+): Promise<PlanGeneration> {
+  const events = new Channel<AiEvent>(onEvent);
+  return invoke<PlanGeneration>("generate_plan", { id, project, events });
 }
 
 /**

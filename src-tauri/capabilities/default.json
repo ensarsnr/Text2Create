@@ -24,6 +24,9 @@
     "allow-run-ai-request",
     "allow-cancel-ai-request",
     "allow-extract-requirements",
-    "allow-answer-questions"
+    "allow-answer-questions",
+    "allow-decide-requirement",
+    "allow-decide-plan",
+    "allow-generate-plan"
   ]
 }

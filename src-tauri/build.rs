@@ -25,6 +25,8 @@ fn main() {
             "cancel_ai_request",
             "extract_requirements",
             "answer_questions",
+            "decide_requirement",
+            "decide_plan",
             "generate_plan",
         ]),
     ))

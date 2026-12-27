@@ -1436,3 +1436,115 @@ select:focus-visible {
     transition: none !important;
   }
 }
+
+/* Plans (#29) */
+
+.status-tag.plan-state-draft {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.status-tag.plan-state-approved {
+  color: var(--success);
+  background: var(--success-background);
+}
+
+.status-tag.plan-state-archived {
+  color: var(--muted);
+}
+
+.record.plan.plan-archived {
+  opacity: 0.75;
+}
+
+.tasks {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+
+.task.inactive {
+  opacity: 0.6;
+}
+
+.task-number {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.task-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.task-body p {
+  margin: 0;
+}
+
+.task-title {
+  font-weight: 600;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.params {
+  margin: 4px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.param {
+  display: flex;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.param dt {
+  color: var(--muted);
+}
+
+.param dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.limitations {
+  margin: 0;
+  padding-left: 20px;
+}
+
+.confirm {
+  padding: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+
+.confirm p {
+  margin: 0 0 8px;
+}

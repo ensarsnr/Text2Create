@@ -5,6 +5,7 @@ import type {
   Actor,
   Artifact,
   ArtifactStatus,
+  PlanStatus,
   ProvenanceRecord,
   Requirement,
   RequirementOrigin,
@@ -84,6 +85,27 @@ export function requirementStatusLabel(status: RequirementStatus): string {
     case "superseded":
       return "Superseded";
   }
+}
+
+export function planStatusLabel(status: PlanStatus): string {
+  switch (status.state) {
+    case "draft":
+      return "Draft";
+    case "approved":
+      return "Approved";
+    case "archived":
+      return "Archived";
+  }
+}
+
+const ACTIONS: Record<string, string> = {
+  "embedded.generate_firmware": "Write the firmware with the AI model",
+  "embedded.compile_firmware": "Compile the firmware",
+};
+
+/** A plain-language name of a task's action, or the action as recorded. */
+export function actionLabel(action: string): string {
+  return ACTIONS[action] ?? action;
 }
 
 export function originLabel(origin: RequirementOrigin): string {

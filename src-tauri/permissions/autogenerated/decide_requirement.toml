@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-decide-requirement"
+description = "Enables the decide_requirement command without any pre-configured scope."
+commands.allow = ["decide_requirement"]
+
+[[permission]]
+identifier = "deny-decide-requirement"
+description = "Denies the decide_requirement command without any pre-configured scope."
+commands.deny = ["decide_requirement"]

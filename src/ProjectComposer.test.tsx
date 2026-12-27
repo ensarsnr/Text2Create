@@ -51,6 +51,7 @@ function project(requirements = 0): ProjectView {
         acceptance: [],
       })),
       artifacts: [],
+      plans: [],
     },
     artifacts: null,
     interrupted_rollback: null,
