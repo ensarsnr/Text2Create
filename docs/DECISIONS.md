@@ -883,7 +883,7 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
   - Cycles and requirements that stopped being confirmed are refused by the Project IR when the change is applied.
   - Nothing is repaired, guessed, or retried.
 - **The change set** declares the domains of the plan's actions that the project does not list yet, then adds one `draft` plan. It is applied with the model as the actor, the prompt and answer digests, and the confirmed requirements with their revisions as inputs. The model cannot approve plans; the user approves a draft (ADR-0031).
-- **The command `generate_plan`** runs the request like any AI request (cancellable, with events; ADR-0023), checks before sending and before applying that the project is open and changeable, and returns the number of tasks, the limitations, and the project, or the reason no plan can be made. The frontend may not call it yet: its permission is added to the window's capability with the screen that uses it (#29).
+- **The command `generate_plan`** runs the request like any AI request (cancellable, with events; ADR-0023), checks before sending and before applying that the project is open and changeable, and returns the number of tasks, the limitations, and the project, or the reason no plan can be made. The frontend may not call it yet: its permission is added to the window's capability with the screen that uses it (#29). *Update:* the plan section of #29 added it to the capability, with `decide_requirement` and `decide_plan`, which approve a plan only if it passes the tool registry's check.
 
 **Alternatives considered:**
 

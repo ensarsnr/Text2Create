@@ -9,9 +9,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use text2create_ir::KeptTarget;
-use text2create_ir::change::{ChangeSet, Operation};
+use text2create_ir::change::{ChangeSet, Operation, PlanDecision, Ref, RequirementDecision};
 use text2create_ir::domain::DomainRegistry;
-use text2create_ir::ids::ProjectId;
+use text2create_ir::ids::{PlanId, ProjectId, RequirementId};
 use text2create_ir::model::{Activity, ProjectDocument, ProvenanceRecord};
 use text2create_ir::scalar::{Digest, Text};
 use text2create_ir::source::{Source, SystemClock, UuidV7Generator};
@@ -421,6 +421,93 @@ impl ProjectService {
         Ok(())
     }
 
+    /// Confirms or rejects the requirement `requirement` of the open project
+    /// `id`, as a user edit. `rev` is the revision the user saw; the decision
+    /// is refused if the requirement changed since.
+    pub fn decide_requirement(
+        &mut self,
+        id: &str,
+        requirement: &str,
+        rev: u32,
+        decision: RequirementDecision,
+    ) -> Result<ProjectView, String> {
+        self.check_changeable(id)?;
+        let requirement: RequirementId = requirement
+            .parse()
+            .map_err(|_| "The requirement is not valid.".to_owned())?;
+        let found = self
+            .open_project(id)?
+            .project()
+            .document()
+            .requirements
+            .iter()
+            .find(|r| r.id == requirement)
+            .ok_or("The requirement was not found.")?;
+        if found.provenance.rev != rev {
+            return Err("The requirement changed after it was shown. Review it again.".to_owned());
+        }
+        self.apply_user_operation(Operation::DecideRequirement {
+            requirement: Ref::Id(requirement),
+            decision,
+        })
+    }
+
+    /// Approves or archives the plan `plan` of the open project `id`, as a
+    /// user edit. `rev` is the revision the user saw; the decision is refused
+    /// if the plan changed since. A plan is approved only if every active
+    /// task passes the check of the built-in tool registry (ADR-0028).
+    pub fn decide_plan(
+        &mut self,
+        id: &str,
+        plan: &str,
+        rev: u32,
+        decision: PlanDecision,
+    ) -> Result<ProjectView, String> {
+        self.check_changeable(id)?;
+        let plan: PlanId = plan
+            .parse()
+            .map_err(|_| "The plan is not valid.".to_owned())?;
+        let found = self
+            .open_project(id)?
+            .project()
+            .document()
+            .plans
+            .iter()
+            .find(|p| p.id == plan)
+            .ok_or("The plan was not found.")?;
+        if found.provenance.rev != rev {
+            return Err("The plan changed after it was shown. Review it again.".to_owned());
+        }
+        if decision == PlanDecision::Approve
+            && let Err(problems) = text2create_tools::builtin::registry().check_plan(found)
+        {
+            let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+            return Err(format!(
+                "The plan cannot be approved: {}.",
+                problems.join("; ")
+            ));
+        }
+        self.apply_user_operation(Operation::DecidePlan {
+            plan: Ref::Id(plan),
+            decision,
+        })
+    }
+
+    /// Applies one operation to the open project as a user edit and saves it.
+    fn apply_user_operation(&mut self, operation: Operation) -> Result<ProjectView, String> {
+        self.pending = None;
+        let project = self.current.as_mut().ok_or("No project is open.")?;
+        project
+            .apply(
+                &Source::user_edit(),
+                &ChangeSet::new(vec![operation]),
+                &mut self.clock,
+                &mut self.ids,
+            )
+            .map_err(|e| e.to_string())?;
+        view(project)
+    }
+
     /// The project `id`, which must be open.
     pub fn current(&self, id: &str) -> Result<ProjectView, String> {
         view(self.open_project(id)?)
@@ -610,6 +697,32 @@ pub fn apply_project_changes(
     lock(&state)?.apply_user_changes(&changes)
 }
 
+/// Confirms or rejects a requirement of the open project `project`.
+/// `decision` is `confirm` or `reject`.
+#[tauri::command]
+pub fn decide_requirement(
+    state: tauri::State<'_, ProjectState>,
+    project: String,
+    requirement: String,
+    rev: u32,
+    decision: RequirementDecision,
+) -> Result<ProjectView, String> {
+    lock(&state)?.decide_requirement(&project, &requirement, rev, decision)
+}
+
+/// Approves or archives a plan of the open project `project`. `decision` is
+/// `approve` or `archive`.
+#[tauri::command]
+pub fn decide_plan(
+    state: tauri::State<'_, ProjectState>,
+    project: String,
+    plan: String,
+    rev: u32,
+    decision: PlanDecision,
+) -> Result<ProjectView, String> {
+    lock(&state)?.decide_plan(&project, &plan, rev, decision)
+}
+
 #[tauri::command]
 pub fn close_project(state: tauri::State<'_, ProjectState>) -> Result<(), String> {
     lock(&state)?.close()
@@ -743,6 +856,176 @@ mod tests {
         );
         // Nothing was written to the database by the rejected calls.
         assert_eq!(service.list().unwrap().projects[0].name, "Valid");
+    }
+
+    const REQUIREMENT: &str = r#"{"inputs": [], "operations": [{"op": "add_requirement", "kind": "functional", "priority": "must", "title": "Fan", "statement": "The fan turns on.", "origin": {"type": "user", "quote": "fan"}, "acceptance": []}]}"#;
+
+    fn plan_changes(requirement: &str, sketch: &str, declare: bool) -> String {
+        let mut operations = Vec::new();
+        if declare {
+            operations.push(serde_json::json!({"op": "declare_domain", "domain": "embedded"}));
+        }
+        operations.push(serde_json::json!(
+            {"op": "add_plan", "goal": "Write the firmware.", "tasks": [{
+                "title": "Write the sketch", "action": "embedded.generate_firmware",
+                "params": {"sketch": sketch}, "depends_on": [], "inputs": [],
+                "expected_outputs": [], "addresses": [{"id": requirement}]
+            }]}
+        ));
+        serde_json::json!({"inputs": [], "operations": operations}).to_string()
+    }
+
+    #[test]
+    fn requirements_are_confirmed_or_rejected_as_seen() {
+        let dir = TempDir::new("decide-requirement");
+        let mut service = ProjectService::new(dir.0.clone());
+        let id = service.create("Fan", None).unwrap().id;
+        let view = service.apply_user_changes(REQUIREMENT).unwrap();
+        let requirement = &view.document.requirements[0];
+        let (rid, rev) = (requirement.id.to_string(), requirement.provenance.rev);
+
+        let confirmed = service
+            .decide_requirement(&id, &rid, rev, RequirementDecision::Confirm)
+            .unwrap();
+        let requirement = &confirmed.document.requirements[0];
+        assert!(matches!(
+            requirement.status,
+            text2create_ir::model::RequirementStatus::Confirmed { .. }
+        ));
+        let record = confirmed.document.provenance.last().unwrap();
+        assert_eq!(record.activity, Activity::UserEdit {});
+        // A decision made on an older revision is refused.
+        assert_eq!(
+            service
+                .decide_requirement(&id, &rid, rev, RequirementDecision::Reject)
+                .unwrap_err(),
+            "The requirement changed after it was shown. Review it again."
+        );
+        assert!(
+            service
+                .decide_requirement(&id, "not-an-id", rev, RequirementDecision::Reject)
+                .is_err()
+        );
+        assert_eq!(
+            service
+                .decide_requirement(
+                    "prj_01930000-0000-7000-8000-0000000000ff",
+                    &rid,
+                    rev,
+                    RequirementDecision::Reject
+                )
+                .unwrap_err(),
+            "Another project is open now. Nothing was changed."
+        );
+        let rejected = service
+            .decide_requirement(
+                &id,
+                &rid,
+                requirement.provenance.rev,
+                RequirementDecision::Reject,
+            )
+            .unwrap();
+        assert!(matches!(
+            rejected.document.requirements[0].status,
+            text2create_ir::model::RequirementStatus::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn only_plans_that_pass_the_tool_check_are_approved() {
+        let dir = TempDir::new("decide-plan");
+        let mut service = ProjectService::new(dir.0.clone());
+        let id = service.create("Fan", None).unwrap().id;
+        let view = service.apply_user_changes(REQUIREMENT).unwrap();
+        let requirement = &view.document.requirements[0];
+        let rid = requirement.id.to_string();
+        service
+            .decide_requirement(
+                &id,
+                &rid,
+                requirement.provenance.rev,
+                RequirementDecision::Confirm,
+            )
+            .unwrap();
+
+        // A task whose parameters the tool refuses.
+        let view = service
+            .apply_user_changes(&plan_changes(&rid, "firmware/fan.ino", true))
+            .unwrap();
+        let plan = &view.document.plans[0];
+        let error = service
+            .decide_plan(
+                &id,
+                &plan.id.to_string(),
+                plan.provenance.rev,
+                PlanDecision::Approve,
+            )
+            .unwrap_err();
+        assert!(
+            error.starts_with("The plan cannot be approved: "),
+            "{error}"
+        );
+        assert!(error.contains("named after its folder"), "{error}");
+        let archived = service
+            .decide_plan(
+                &id,
+                &plan.id.to_string(),
+                plan.provenance.rev,
+                PlanDecision::Archive,
+            )
+            .unwrap();
+        assert!(matches!(
+            archived.document.plans[0].status,
+            text2create_ir::model::PlanStatus::Archived { .. }
+        ));
+
+        let view = service
+            .apply_user_changes(&plan_changes(&rid, "firmware/fan/fan.ino", false))
+            .unwrap();
+        let plan = view
+            .document
+            .plans
+            .iter()
+            .find(|p| p.status == text2create_ir::model::PlanStatus::Draft {})
+            .unwrap();
+        assert!(
+            service
+                .decide_plan(
+                    &id,
+                    &plan.id.to_string(),
+                    plan.provenance.rev + 1,
+                    PlanDecision::Approve
+                )
+                .unwrap_err()
+                .contains("changed after it was shown")
+        );
+        let approved = service
+            .decide_plan(
+                &id,
+                &plan.id.to_string(),
+                plan.provenance.rev,
+                PlanDecision::Approve,
+            )
+            .unwrap();
+        assert!(
+            approved
+                .document
+                .plans
+                .iter()
+                .any(|p| matches!(p.status, text2create_ir::model::PlanStatus::Approved { .. }))
+        );
+        // A requirement that an approved plan addresses cannot be rejected.
+        let requirement = &approved.document.requirements[0];
+        assert!(
+            service
+                .decide_requirement(
+                    &id,
+                    &rid,
+                    requirement.provenance.rev,
+                    RequirementDecision::Reject
+                )
+                .is_err()
+        );
     }
 
     /// A domain whose version 2 renamed the payload field `pin` to `gpio`.

@@ -270,6 +270,12 @@ function recordNames(document: ProjectDocument): Map<string, string> {
   for (const artifact of document.artifacts) {
     names.set(artifact.id, artifact.path);
   }
+  for (const plan of document.plans) {
+    names.set(plan.id, `Plan “${plan.goal}”`);
+    for (const task of plan.tasks) {
+      names.set(task.id, `Task “${task.title}”`);
+    }
+  }
   return names;
 }
 

@@ -63,6 +63,8 @@ pub fn run() {
             projects::open_project,
             projects::apply_project_changes,
             projects::close_project,
+            projects::decide_requirement,
+            projects::decide_plan,
             projects::project_history,
             projects::plan_project_rollback,
             projects::roll_back_project,

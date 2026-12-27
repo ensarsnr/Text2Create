@@ -1,9 +1,11 @@
-import { useId, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   closeProject,
+  decideRequirement,
   errorMessage,
   type Artifact,
   type ArtifactCheck,
+  type Plan,
   type ProjectView,
   type ProvenanceRecord,
   type Requirement,
@@ -11,8 +13,10 @@ import {
 import { AppShell, Avatar, Nav, NavItem, PageHeader } from "./AppShell";
 import { DateText } from "./DateText";
 import { HistoryPanel, InterruptedRollback } from "./HistoryPanel";
+import { PlanSection } from "./PlanSection";
 import { Icon, type IconName } from "./icons";
 import { ProjectComposer } from "./ProjectComposer";
+import { Detail, Details, EmptyState, ProvenanceDetail } from "./Records";
 import {
   OWNERSHIP,
   PRIORITY,
@@ -35,7 +39,7 @@ interface Props {
   onClosed: () => void;
 }
 
-type Section = "overview" | "describe" | "requirements" | "files" | "history";
+type Section = "overview" | "describe" | "requirements" | "plan" | "files" | "history";
 
 const SECTIONS: Record<Section, { label: string; icon: IconName; intro: string }> = {
   overview: {
@@ -53,6 +57,11 @@ const SECTIONS: Record<Section, { label: string; icon: IconName; intro: string }
     icon: "checklist",
     intro: "What the project must do, with where each requirement came from.",
   },
+  plan: {
+    label: "Plan",
+    icon: "layers",
+    intro: "The steps that turn the confirmed requirements into the project. Approve a plan before anything runs.",
+  },
   files: {
     label: "Files",
     icon: "file",
@@ -65,7 +74,7 @@ const SECTIONS: Record<Section, { label: string; icon: IconName; intro: string }
   },
 };
 
-const ORDER: Section[] = ["overview", "describe", "requirements", "files", "history"];
+const ORDER: Section[] = ["overview", "describe", "requirements", "plan", "files", "history"];
 
 export function ProjectWorkspace({ project, onChanged, onClosed }: Props) {
   const { document } = project;
@@ -100,6 +109,7 @@ export function ProjectWorkspace({ project, onChanged, onClosed }: Props) {
 
   const badges: Partial<Record<Section, number>> = {
     requirements: document.requirements.length,
+    plan: document.plans.filter((p) => p.status.state !== "archived").length,
     files: document.artifacts.length,
   };
 
@@ -186,9 +196,20 @@ export function ProjectWorkspace({ project, onChanged, onClosed }: Props) {
       )}
       {current === "requirements" && (
         <RequirementsSection
+          projectId={project.id}
           requirements={document.requirements}
           provenance={document.provenance}
           onDescribe={interrupted ? undefined : () => setSection("describe")}
+          onChanged={interrupted ? undefined : onChanged}
+        />
+      )}
+      {current === "plan" && (
+        <PlanSection
+          key={project.id}
+          project={project}
+          changeable={!interrupted}
+          onChanged={onChanged}
+          onRequirements={() => setSection("requirements")}
         />
       )}
       {current === "files" && (
@@ -254,7 +275,8 @@ function Overview({
         <div className="overview-main">
           <NextStep
             interrupted={project.interrupted_rollback !== null}
-            requirements={requirements.length}
+            requirements={requirements}
+            plans={document.plans}
             attention={attention}
             onGo={onGo}
           />
@@ -347,18 +369,23 @@ function Stat({
 function NextStep({
   interrupted,
   requirements,
+  plans,
   attention,
   onGo,
 }: {
   interrupted: boolean;
-  requirements: number;
+  requirements: Requirement[];
+  plans: Plan[];
   attention: number;
   onGo: (section: Section) => void;
 }) {
+  const proposed = requirements.filter((r) => r.status.state === "proposed").length;
+  const confirmed = requirements.filter((r) => r.status.state === "confirmed").length;
+  const state = (s: Plan["status"]["state"]) => plans.some((p) => p.status.state === s);
   let step: { title: string; text: string; action: string; section: Section } | null;
   if (interrupted) {
     step = null;
-  } else if (requirements === 0) {
+  } else if (requirements.length === 0) {
     step = {
       title: "Describe what you want to build",
       text: "Write a few sentences about the project. The AI turns them into requirements and asks about what is unclear.",
@@ -372,12 +399,33 @@ function NextStep({
       action: "Show files",
       section: "files",
     };
-  } else {
+  } else if (proposed > 0 || confirmed === 0) {
     step = {
       title: "Review the requirements",
-      text: "Read each requirement and where it came from. Describe the project again to add or correct them. Plans and builds are not available yet.",
+      text: "Confirm the requirements you agree with and reject the others. Plans are made only for confirmed requirements.",
       action: "Show requirements",
       section: "requirements",
+    };
+  } else if (state("draft")) {
+    step = {
+      title: "Review the draft plan",
+      text: "Check the steps the AI proposed, then approve the plan or archive it.",
+      action: "Show plan",
+      section: "plan",
+    };
+  } else if (state("approved")) {
+    step = {
+      title: "The plan is approved",
+      text: "Running plans is not available yet. You can look at the approved plan at any time.",
+      action: "Show plan",
+      section: "plan",
+    };
+  } else {
+    step = {
+      title: "Make a plan",
+      text: "The AI proposes steps for the confirmed requirements, using only the actions Text2Create has.",
+      action: "Make a plan",
+      section: "plan",
     };
   }
   if (!step) return null;
@@ -402,14 +450,19 @@ function NextStep({
 type PriorityFilter = "all" | Requirement["priority"];
 
 function RequirementsSection({
+  projectId,
   requirements,
   provenance,
   onDescribe,
+  onChanged,
 }: {
+  projectId: string;
   requirements: Requirement[];
   provenance: ProvenanceRecord[];
   /** Opens the composer, if the project can be changed. */
   onDescribe?: () => void;
+  /** Called after a decision, if the project can be changed. */
+  onChanged?: (project: ProjectView) => void;
 }) {
   const [filter, setFilter] = useState<PriorityFilter>("all");
   const shown =
@@ -455,7 +508,13 @@ function RequirementsSection({
       ) : (
         <ul className="record-list">
           {shown.map((requirement) => (
-            <RequirementItem key={requirement.id} requirement={requirement} provenance={provenance} />
+            <RequirementItem
+              key={requirement.id}
+              projectId={projectId}
+              requirement={requirement}
+              provenance={provenance}
+              onChanged={onChanged}
+            />
           ))}
         </ul>
       )}
@@ -515,24 +574,6 @@ function FilesSection({
   );
 }
 
-function EmptyState({
-  icon,
-  title,
-  children,
-}: {
-  icon: IconName;
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="empty-state">
-      <Icon name={icon} className="empty-icon" />
-      <p className="empty-title">{title}</p>
-      <div className="empty-text muted">{children}</div>
-    </div>
-  );
-}
-
 /** The time of a provenance record, or "Unknown" if the record is not found. */
 function LastUpdate({ records, id }: { records: ProvenanceRecord[]; id: string }) {
   const record = findProvenance(records, id);
@@ -540,12 +581,33 @@ function LastUpdate({ records, id }: { records: ProvenanceRecord[]; id: string }
 }
 
 function RequirementItem({
+  projectId,
   requirement,
   provenance,
+  onChanged,
 }: {
+  projectId: string;
   requirement: Requirement;
   provenance: ProvenanceRecord[];
+  onChanged?: (project: ProjectView) => void;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const state = requirement.status.state;
+
+  async function decide(decision: "confirm" | "reject") {
+    if (!onChanged) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onChanged(await decideRequirement(projectId, requirement, decision));
+    } catch (failure) {
+      setError(`The decision was not saved. ${errorMessage(failure)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <li className={`record requirement priority-${requirement.priority}`} aria-label={requirement.title}>
       <h3>{requirement.title}</h3>
@@ -571,6 +633,26 @@ function RequirementItem({
             ))}
           </ul>
         </>
+      )}
+      {onChanged && state !== "superseded" && (
+        <div className="actions decision">
+          {state !== "confirmed" && (
+            <button type="button" className="primary" onClick={() => void decide("confirm")} disabled={busy}>
+              <Icon name="check" />
+              Confirm
+            </button>
+          )}
+          {state !== "rejected" && (
+            <button type="button" onClick={() => void decide("reject")} disabled={busy}>
+              Reject
+            </button>
+          )}
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="message error">
+          {error}
+        </p>
       )}
       <p className="muted small">
         Last updated{" "}
@@ -645,66 +727,5 @@ function ArtifactItem({
         <ProvenanceDetail term="Last changed by" records={provenance} id={artifact.provenance.modified} />
       </Details>
     </li>
-  );
-}
-
-/** Technical details of a record, hidden until the user opens them. */
-function Details({ children }: { children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  return (
-    <div className="details">
-      <button
-        type="button"
-        className="link"
-        aria-expanded={open}
-        aria-controls={id}
-        onClick={() => setOpen(!open)}
-      >
-        {open ? "Hide technical details" : "Show technical details"}
-      </button>
-      {open && (
-        <dl id={id} className="details-list">
-          {children}
-        </dl>
-      )}
-    </div>
-  );
-}
-
-function Detail({ term, mono, children }: { term: string; mono?: boolean; children: ReactNode }) {
-  return (
-    <div className="detail">
-      <dt>{term}</dt>
-      <dd className={mono ? "mono" : undefined}>{children}</dd>
-    </div>
-  );
-}
-
-function ProvenanceDetail({
-  term,
-  records,
-  id,
-}: {
-  term: string;
-  records: ProvenanceRecord[];
-  id: string;
-}) {
-  const record = findProvenance(records, id);
-  return (
-    <Detail term={term}>
-      {record ? (
-        <>
-          {actorLabel(record.actor)}, {activityLabel(record.activity)},{" "}
-          <DateText iso={record.at} />
-          <br />
-          <span className="mono">{id}</span>
-        </>
-      ) : (
-        <>
-          Record not found <span className="mono">{id}</span>
-        </>
-      )}
-    </Detail>
   );
 }

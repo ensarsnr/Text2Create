@@ -170,7 +170,14 @@ The automated tests of requirement extraction and clarification ([ADR-0024](DECI
 
 ## Evaluating Plan Generation
 
-Plan generation ([ADR-0033](DECISIONS.md#adr-0033-plan-generation)) is tested with hand-written answers only. No screen calls it yet; a manual evaluation with a real model will be described here with the plan screen (#29).
+Plan generation ([ADR-0033](DECISIONS.md#adr-0033-plan-generation)) is tested with hand-written answers only. After changes to the prompt, the schema, the validation, or the plan section, test it in the application with a real provider. Each generation sends one request, which OpenAI or Google bills; requests to Ollama cost nothing.
+
+1. Choose a model in **AI settings**, open a project, and describe it in **Describe** so that it has requirements.
+2. In **Requirements**, confirm at least one requirement and reject another.
+3. In **Plan**, select **Generate a plan**. The request sends only the confirmed requirements. The result is either a draft plan whose tasks use only `embedded.generate_firmware`, with limitations for work that no action performs yet, or a message that no plan can be made. A refused answer says that nothing was changed.
+4. Select **Approve plan**, then **Keep as draft**: nothing changes. Approve it: the plan is approved and cannot be approved again. Archive a plan: it moves to the end of the list.
+5. Try to reject a requirement that an approved plan addresses: the decision is refused with the reason.
+6. Record the model, the prompt version (`planning-v1`), and the results in the pull request.
 
 ## Testing the Project Composer
 
