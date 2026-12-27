@@ -56,6 +56,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0031](#adr-0031-task-parameters-plan-editing-and-plan-versions) | Task parameters, plan editing, and plan versions | Accepted (provisional) |
 | [ADR-0032](#adr-0032-application-actions-in-the-tool-registry) | Application actions in the tool registry | Accepted (provisional) |
 | [ADR-0033](#adr-0033-plan-generation) | Plan generation | Accepted (provisional) |
+| [ADR-0034](#adr-0034-execution-broker-and-approval-by-impact) | Execution broker and approval by impact | Accepted (provisional) |
 
 ---
 
@@ -899,6 +900,51 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - With the built-in registry, plans can only contain `embedded.generate_firmware` tasks until program tools such as Arduino CLI (#33) are registered; the limitations tell the user what is missing.
 - Requirements can only be confirmed through change sets that the frontend cannot send yet. A screen to confirm requirements and the plan screen are needed before plans can be generated in the app.
 - No new packages.
+
+## ADR-0034: Execution broker and approval by impact
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-27
+
+**Context:** AI-planned operations will run programs on the user's computer. ADR-0011 requires explicit approval for consequential operations and least privilege, and left the approval granularity open. ADR-0028 has tools prepare runs (a program and an argument list, or an application step) that match their declarations, but nothing runs them yet. [#26](https://github.com/ensarsnr/Text2Create/issues/26) asks for a broker that every execution goes through: it enforces the declared permissions, asks for approval of consequential operations, and records its decisions. On 2026-12-27 the maintainer chose approval by impact.
+
+**Decision:**
+
+- **A `text2create-broker` crate** without a Tauri dependency. It depends on the IR, the store, and the tools crate, and adds no new packages.
+- **Only approved plans run.** The broker prepares the run of a task only if the plan is approved and the task is active. It uses the registry (`Registry::prepare` with the tool's latest version), which refuses parameters and runs outside the tool's declaration.
+- **Approval by impact:**
+  - Approving a plan (ADR-0031) covers its `ReadOnly` and `ProjectChange` runs. They stay inside the project directory, and the project history can restore their changes.
+  - Every `Consequential` run (network, hardware, effects outside the project) needs its own approval. The approval shows the exact program, arguments, and working directory, and the files, hosts, and hardware it uses.
+  - An approval names the request by its SHA-256 digest, so a request that differs in anything, such as another task, other arguments, or another program file, needs a new approval.
+  - A rejection stops the task.
+  - Approvals are created only by the application from the user's decision, never from model output.
+- **Programs:**
+  - Programs are found by name in search directories that the application fixes. They are absolute paths, never the user's `PATH`, and never inside the project.
+  - The program must be a regular executable file that only its owner can change. Symbolic links are resolved, and the request records the program's real path and the digest of its file. The digest is checked again just before the program starts, so a program replaced after the request does not run.
+- **Files:**
+  - Project files are given to programs as absolute paths in the project's `files/` directory.
+  - No existing component of such a path may be a symbolic link. This is checked when the request is made and again before the run (`text2create_store::confine_path`).
+  - The working directory is `files/`.
+- **Environment:**
+  - Programs start with an empty environment except an allow-list (`HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `USER`), with `PATH` set to the search directories, so secrets in the application's environment never reach them.
+  - They get no standard input, and arguments never pass through a shell.
+- **Audit:** every refusal, approval, rejection, start, and end is reported to an audit sink with the task and the request digest.
+- **Output:** the broker keeps at most 1 MiB of standard output and of standard error and marks truncation. Time limits, cancellation, process-tree termination, and stored logs are [#27](https://github.com/ensarsnr/Text2Create/issues/27).
+- **Application actions** (ADR-0032) are prepared and checked like other runs, but the application performs them; the broker refuses to run them.
+- **Where records are stored (proposed for the next part of #26):** approval decisions and audit events refer to runs on one computer (program paths and digests), and task runs are stored outside the Project IR (PROJECT_IR, #27). They will therefore be stored with the task runs in the project database, linked to the plan, the task, and the user's provenance, rather than in the Project IR document as the issue first suggested. The application commands, events, and the approval dialog (#29) come with that part.
+
+**Alternatives considered:**
+
+- Approval of every run, even after the plan is approved: safer, but it asks the user again for changes that the history can undo.
+- Plan approval for everything: fewer prompts, but consequential runs would happen without the user seeing the exact operation, which ADR-0011 forbids.
+- Searching the user's `PATH`: a changed `PATH` or a directory such as `.` could substitute a program.
+- Following symbolic links inside the project when they point inside it: as for artifact files (#13), refusing every link is simpler to reason about.
+
+**Consequences:**
+
+- A program that ignores its arguments can still read or write other files or reach the network, because there is no operating-system sandbox; that is a separate research issue. The broker limits what runs and what it is given, and the approval shows what it declares.
+- A program can only run if it is in one of the search directories. Users with tools elsewhere need the application to add that directory (to be designed with the tool adapters, #33).
+- The broker uses Unix file APIs; the application targets macOS.
 
 ---
 

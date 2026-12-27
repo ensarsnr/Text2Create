@@ -3705,6 +3705,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "text2create-broker"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "text2create-ir",
+ "text2create-store",
+ "text2create-tools",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "text2create-domains"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,350 @@
+//! The broker: from an approved plan's task to a checked run.
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use text2create_ir::ids::TaskId;
+use text2create_ir::model::{Plan, PlanStatus, TaskDisposition};
+use text2create_ir::scalar::{Digest, ProjectPath};
+use text2create_store::{ArtifactError, FILES_DIRECTORY, confine_path};
+use text2create_tools::{Arg, PrepareError, Registry, Run};
+
+use crate::programs::{Programs, ProgramsError, digest_file};
+use crate::request::{Action, ApprovalNeed, ProgramRun, RunRequest};
+
+/// The environment variables a program receives from the application's
+/// environment, if they are set. Everything else is removed, so secrets in
+/// the environment never reach a program. `PATH` is set to the broker's
+/// search directories.
+pub const ENVIRONMENT: &[&str] = &["HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "USER"];
+
+/// The most bytes kept of a program's standard output and of its standard
+/// error. The rest is read and discarded, and the output is marked as
+/// truncated.
+pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// The user's decision about a run that needs approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    /// The digest of the request the user saw ([`RunRequest::digest`]).
+    pub request: Digest,
+    pub decision: ApprovalDecision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approved,
+    Rejected,
+}
+
+/// Something the broker did or refused, for the audit record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuditEvent {
+    /// A task was refused before anything ran.
+    Refused { task: TaskId, reason: String },
+    /// The user approved the request.
+    Approved { task: TaskId, request: Digest },
+    /// The user rejected the request; the task stops.
+    Rejected { task: TaskId, request: Digest },
+    /// The program started.
+    Started { task: TaskId, request: Digest },
+    /// The program ended with an exit code, or `None` if a signal ended it.
+    Finished {
+        task: TaskId,
+        request: Digest,
+        exit_code: Option<i32>,
+    },
+}
+
+/// Where the broker reports what it does. The application stores the
+/// events with the task's runs.
+pub trait Audit {
+    fn record(&mut self, event: AuditEvent);
+}
+
+impl Audit for Vec<AuditEvent> {
+    fn record(&mut self, event: AuditEvent) {
+        self.push(event);
+    }
+}
+
+/// Why a task did not run.
+#[derive(Debug, thiserror::Error)]
+pub enum BrokerError {
+    #[error("the plan is not approved; only tasks of an approved plan run")]
+    PlanNotApproved,
+    #[error("the task {0} is not a task of the plan")]
+    UnknownTask(TaskId),
+    #[error("the task {0} was skipped or cancelled")]
+    InactiveTask(TaskId),
+    #[error(transparent)]
+    Prepare(#[from] PrepareError),
+    #[error(transparent)]
+    Program(#[from] ProgramsError),
+    #[error("the file `{}` cannot be given to the program: {source}", path.as_str())]
+    Path {
+        path: ProjectPath,
+        #[source]
+        source: ArtifactError,
+    },
+    #[error("this run has effects outside the project and needs your approval")]
+    ApprovalRequired,
+    #[error("the approval is for a different request; review the run again")]
+    ApprovalMismatch,
+    #[error("you rejected this run; the task was stopped")]
+    Rejected,
+    #[error("the program `{}` changed after the run was prepared; review the run again", .0.display())]
+    ProgramChanged(PathBuf),
+    #[error("this is a step of the application; the application performs it")]
+    ApplicationStep,
+    #[error("the program could not be started: {0}")]
+    Start(#[source] io::Error),
+}
+
+/// What a program wrote and how it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramOutput {
+    /// The exit code, or `None` if a signal ended the program.
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Whether output beyond [`MAX_OUTPUT_BYTES`] was discarded.
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+impl ProgramOutput {
+    /// Whether the program ended with exit code 0.
+    pub fn succeeded(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+}
+
+/// The execution broker of one project.
+pub struct Broker<'a> {
+    registry: &'a Registry,
+    programs: Programs,
+    /// The project directory, which contains `files/`.
+    project: PathBuf,
+}
+
+impl<'a> Broker<'a> {
+    /// A broker for the project in `project` (the directory that contains
+    /// `files/`), with the tools of `registry` and programs from `programs`.
+    pub fn new(registry: &'a Registry, programs: Programs, project: impl Into<PathBuf>) -> Self {
+        Self {
+            registry,
+            programs,
+            project: project.into(),
+        }
+    }
+
+    /// Prepares the run of the task `task` of `plan`: the plan must be
+    /// approved and the task active, its tool must prepare a run within its
+    /// declaration, the program must be found, and no file it is given may
+    /// be reached through a symbolic link. Nothing runs. Refusals are
+    /// reported to `audit`.
+    pub fn prepare(
+        &self,
+        plan: &Plan,
+        task: TaskId,
+        audit: &mut dyn Audit,
+    ) -> Result<RunRequest, BrokerError> {
+        self.prepare_checked(plan, task).inspect_err(|error| {
+            audit.record(AuditEvent::Refused {
+                task,
+                reason: error.to_string(),
+            });
+        })
+    }
+
+    fn prepare_checked(&self, plan: &Plan, task_id: TaskId) -> Result<RunRequest, BrokerError> {
+        if !matches!(plan.status, PlanStatus::Approved { .. }) {
+            return Err(BrokerError::PlanNotApproved);
+        }
+        let task = plan
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .ok_or(BrokerError::UnknownTask(task_id))?;
+        if !matches!(task.disposition, TaskDisposition::Active {}) {
+            return Err(BrokerError::InactiveTask(task_id));
+        }
+        let prepared = self
+            .registry
+            .prepare(&task.action, None, &task.params.to_value())?;
+        let action = match prepared.run {
+            Run::Application(run) => {
+                for path in run.reads.iter().chain(&run.writes) {
+                    self.confine(path)?;
+                }
+                Action::Application(run)
+            }
+            Run::Program(invocation) => {
+                let program = self
+                    .programs
+                    .resolve(invocation.executable, &self.project)?;
+                for path in invocation.reads.iter().chain(&invocation.writes) {
+                    self.confine(path)?;
+                }
+                let args = invocation
+                    .args
+                    .iter()
+                    .map(|arg| match arg {
+                        Arg::Text(text) => Ok(text.clone()),
+                        Arg::Path(path) => Ok(self.confine(path)?.to_string_lossy().into_owned()),
+                    })
+                    .collect::<Result<_, BrokerError>>()?;
+                Action::Program(ProgramRun {
+                    program: program.path,
+                    program_digest: program.digest,
+                    args,
+                    working_directory: self.project.join(FILES_DIRECTORY),
+                    reads: invocation.reads,
+                    writes: invocation.writes,
+                    network: invocation.network,
+                    hardware: invocation.hardware,
+                })
+            }
+        };
+        Ok(RunRequest {
+            plan: plan.id,
+            task: task_id,
+            tool: prepared.tool,
+            version: prepared.version,
+            impact: prepared.impact,
+            approval: ApprovalNeed::of(prepared.impact),
+            action,
+        })
+    }
+
+    fn confine(&self, path: &ProjectPath) -> Result<PathBuf, BrokerError> {
+        confine_path(&self.project, path).map_err(|source| BrokerError::Path {
+            path: path.clone(),
+            source,
+        })
+    }
+
+    /// Runs the program of `request`, which [`Broker::prepare`] returned.
+    /// A request that needs approval runs only with an approval of exactly
+    /// this request; a rejection stops it. The program file and the paths
+    /// are checked again just before it starts. Every outcome is reported
+    /// to `audit`.
+    pub fn run(
+        &self,
+        request: &RunRequest,
+        approval: Option<&Approval>,
+        audit: &mut dyn Audit,
+    ) -> Result<ProgramOutput, BrokerError> {
+        let task = request.task;
+        let digest = request.digest();
+        let refuse = |audit: &mut dyn Audit, error: BrokerError| {
+            audit.record(AuditEvent::Refused {
+                task,
+                reason: error.to_string(),
+            });
+            Err(error)
+        };
+        let Action::Program(run) = &request.action else {
+            return refuse(audit, BrokerError::ApplicationStep);
+        };
+        if request.approval == ApprovalNeed::Required {
+            match approval {
+                None => return refuse(audit, BrokerError::ApprovalRequired),
+                Some(a) if a.request != digest => {
+                    return refuse(audit, BrokerError::ApprovalMismatch);
+                }
+                Some(Approval {
+                    decision: ApprovalDecision::Rejected,
+                    ..
+                }) => {
+                    audit.record(AuditEvent::Rejected {
+                        task,
+                        request: digest,
+                    });
+                    return Err(BrokerError::Rejected);
+                }
+                Some(_) => audit.record(AuditEvent::Approved {
+                    task,
+                    request: digest.clone(),
+                }),
+            }
+        }
+        if digest_file(&run.program).ok().as_ref() != Some(&run.program_digest) {
+            return refuse(audit, BrokerError::ProgramChanged(run.program.clone()));
+        }
+        for path in run.reads.iter().chain(&run.writes) {
+            if let Err(error) = self.confine(path) {
+                return refuse(audit, error);
+            }
+        }
+
+        let mut command = Command::new(&run.program);
+        command
+            .args(&run.args)
+            .current_dir(&run.working_directory)
+            .env_clear()
+            .env("PATH", join_paths(self.programs.search()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in ENVIRONMENT {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return refuse(audit, BrokerError::Start(error)),
+        };
+        audit.record(AuditEvent::Started {
+            task,
+            request: digest.clone(),
+        });
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let stderr_reader = std::thread::spawn(move || read_limited(stderr));
+        let (stdout, stdout_truncated) = read_limited(stdout);
+        let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or_default();
+        let exit_code = child.wait().ok().and_then(|status| status.code());
+        audit.record(AuditEvent::Finished {
+            task,
+            request: digest,
+            exit_code,
+        });
+        Ok(ProgramOutput {
+            exit_code,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+        })
+    }
+}
+
+fn join_paths(paths: &[PathBuf]) -> std::ffi::OsString {
+    std::env::join_paths(paths).unwrap_or_default()
+}
+
+/// Reads everything from `reader`, keeping at most [`MAX_OUTPUT_BYTES`].
+fn read_limited(mut reader: impl Read) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = MAX_OUTPUT_BYTES - kept.len();
+                if read > room {
+                    truncated = true;
+                }
+                kept.extend_from_slice(&buffer[..read.min(room)]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    (kept, truncated)
+}

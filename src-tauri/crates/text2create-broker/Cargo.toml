@@ -1,0 +1,24 @@
+[package]
+name = "text2create-broker"
+version = "0.1.0"
+description = "The execution broker of Text2Create: runs prepared tool runs with permission checks and approvals"
+authors = ["The Text2Create Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/ensarsnr/Text2Create"
+publish = false
+edition = "2024"
+rust-version = "1.92"
+
+# This crate must not depend on Tauri (ADR-0034). CI verifies this.
+# Every dependency is already used by another crate of the workspace.
+[dependencies]
+serde_json = "1.0.154"
+# SHA-256 digests of programs and of run requests.
+sha2 = { version = "0.11.2", default-features = false }
+text2create-ir = { path = "../text2create-ir" }
+text2create-store = { path = "../text2create-store" }
+text2create-tools = { path = "../text2create-tools" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+text2create-tools = { path = "../text2create-tools", features = ["fake"] }

@@ -55,7 +55,7 @@ use rustix::io::Errno;
 use sha2::Digest as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use text2create_ir::Applied;
 use text2create_ir::change::{ChangeSet, Operation, Ref};
@@ -920,6 +920,41 @@ pub(crate) fn inspect_path(
     match found {
         Ok(found) => Ok(found.map(|file| (file.digest, file.size_bytes))),
         Err(ArtifactError::Missing { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks that the project path `path` can be handed to a program run by
+/// the execution broker (#26) without a symbolic link redirecting it: no
+/// existing component of `files/<path>`, including the last one, is a
+/// symbolic link, and every existing parent is a directory. Components that
+/// do not exist yet are fine; the program may create them. Returns the
+/// absolute path of the file or directory.
+///
+/// A program receives a path, not a handle, so this check cannot prevent a
+/// link that is created after it; the broker runs only programs the user's
+/// plan approved, inside the project directory.
+pub fn confine_path(directory: &Path, path: &ProjectPath) -> Result<PathBuf, ArtifactError> {
+    let text = path.as_str();
+    let checked = open_files(directory, false)
+        .and_then(|files| parent_of(&files, text, false))
+        .and_then(|(parent, name)| {
+            let at = files_path(text);
+            match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                    Err(ArtifactError::SymbolicLink {
+                        path: at.clone(),
+                        at,
+                    })
+                }
+                Ok(_) | Err(Errno::NOENT) => Ok(()),
+                Err(e) => Err(io_error(at, e.into())),
+            }
+        });
+    match checked {
+        Ok(()) | Err(ArtifactError::Missing { .. }) => {
+            Ok(directory.join(FILES_DIRECTORY).join(text))
+        }
         Err(error) => Err(error),
     }
 }
