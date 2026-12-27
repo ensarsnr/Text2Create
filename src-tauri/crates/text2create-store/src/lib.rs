@@ -38,7 +38,7 @@ mod schema;
 
 pub use artifacts::{
     ArtifactCheck, ArtifactError, ArtifactFile, ArtifactStatus, ArtifactWrite, FILES_DIRECTORY,
-    STAGING_DIRECTORY, WriteMode,
+    STAGING_DIRECTORY, WriteMode, confine_path,
 };
 pub use content::MAX_RETAINED_CONTENT;
 pub use rebuild::{RebuildError, RebuiltState};
