@@ -78,7 +78,7 @@ impl DomainCodec for TestDomain {
         1
     }
     fn action_kinds(&self) -> &'static [&'static str] {
-        &["compile", "download", "fail", "generate"]
+        &["compile", "download", "fail", "generate", "publish"]
     }
 }
 
@@ -156,6 +156,20 @@ fn registry() -> Registry {
             Ok(AppRun {
                 reads: Vec::new(),
                 writes: vec![params.path("sketch").unwrap()],
+                ai_model: false,
+            })
+        }))
+        .unwrap();
+    // A step of the application with effects outside the project.
+    let mut publish = descriptor("test.publish", Impact::Consequential, "unused");
+    publish.performer = Performer::Application;
+    publish.permissions.executables = Vec::new();
+    publish.permissions.network = Vec::new();
+    registry
+        .register(FakeTool::application(publish, |params| {
+            Ok(AppRun {
+                reads: vec![params.path("sketch").unwrap()],
+                writes: Vec::new(),
                 ai_model: false,
             })
         }))
@@ -684,4 +698,28 @@ fn a_task_the_broker_refuses_fails_with_the_reason() {
         TaskState::Failed { ref reason, request: None } if reason.contains("not approved")
     ));
     assert!(env.ran(&project).is_empty());
+}
+
+#[test]
+fn a_consequential_step_of_the_application_waits_for_approval_first() {
+    let (mut env, mut project) =
+        Env::new("app-approval", &[("test.publish", "firmware/a.ino", &[])]);
+    let execution = env.start(&mut project);
+    let request = needs_approval(env.step(&mut project, execution));
+    assert!(matches!(
+        env.step(&mut project, execution),
+        Step::Waiting { .. }
+    ));
+    let now = env.clock.now();
+    project
+        .record_approval(&request.approval_record(ApprovalDecision::Approved, now))
+        .unwrap();
+    assert!(matches!(
+        env.step(&mut project, execution),
+        Step::ApplicationStep { task, .. } if task == env.tasks[0]
+    ));
+    assert!(matches!(
+        env.state(&project, execution, 0),
+        TaskState::Running { .. }
+    ));
 }

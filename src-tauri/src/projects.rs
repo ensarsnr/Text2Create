@@ -169,12 +169,12 @@ pub struct ProjectListView {
 /// is open at a time.
 pub struct ProjectService {
     store: ProjectStore,
-    current: Option<OpenProject>,
+    pub(crate) current: Option<OpenProject>,
     /// The rollback plan last shown to the user, which `roll_back` runs.
     /// Cleared by every other operation.
     pending: Option<RollbackPlan>,
-    clock: SystemClock,
-    ids: UuidV7Generator,
+    pub(crate) clock: SystemClock,
+    pub(crate) ids: UuidV7Generator,
 }
 
 fn view(project: &OpenProject) -> Result<ProjectView, String> {
@@ -538,7 +538,7 @@ impl ProjectService {
     }
 
     /// The open project, if it is `id`.
-    fn open_project(&self, id: &str) -> Result<&OpenProject, String> {
+    pub(crate) fn open_project(&self, id: &str) -> Result<&OpenProject, String> {
         match &self.current {
             Some(project) if project.id().to_string() == id => Ok(project),
             Some(_) => Err("Another project is open now. Nothing was changed.".to_owned()),
@@ -667,7 +667,9 @@ impl ProjectService {
 /// The managed state of the project commands.
 pub type ProjectState = Mutex<ProjectService>;
 
-fn lock(state: &ProjectState) -> Result<std::sync::MutexGuard<'_, ProjectService>, String> {
+pub(crate) fn lock(
+    state: &ProjectState,
+) -> Result<std::sync::MutexGuard<'_, ProjectService>, String> {
     state
         .lock()
         .map_err(|_| "The project service is unavailable.".to_owned())

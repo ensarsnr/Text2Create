@@ -28,6 +28,15 @@ fn main() {
             "decide_requirement",
             "decide_plan",
             "generate_plan",
+            "start_execution",
+            "current_execution",
+            "run_execution",
+            "decide_run",
+            "pause_execution",
+            "resume_execution",
+            "cancel_execution",
+            "cancel_task",
+            "retry_task",
         ]),
     ))
     .expect("failed to run tauri-build");

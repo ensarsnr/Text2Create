@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pause-execution"
+description = "Enables the pause_execution command without any pre-configured scope."
+commands.allow = ["pause_execution"]
+
+[[permission]]
+identifier = "deny-pause-execution"
+description = "Denies the pause_execution command without any pre-configured scope."
+commands.deny = ["pause_execution"]

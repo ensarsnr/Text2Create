@@ -16,7 +16,9 @@
 //!   request, but only if preparing the task again gives the same request.
 //! - A step of the application (ADR-0032) is recorded as running and
 //!   returned as [`Step::ApplicationStep`]; the application performs it and
-//!   reports the outcome with [`Orchestrator::finish_application_step`].
+//!   reports the outcome with [`Orchestrator::finish_application_step`]. A
+//!   consequential one waits for the user's approval first, like any other
+//!   run.
 //! - Any other run is recorded as running before the broker starts the
 //!   program, and as succeeded or failed after it ended.
 //!
@@ -207,21 +209,14 @@ impl<'a> Orchestrator<'a> {
             Ok(request) => request,
             Err(error) => return self.failed(project, execution.id, task, error, None, clock),
         };
-        let digest = request.digest();
-        if let Action::Application(_) = request.action {
-            project.transition_task(
-                execution.id,
-                task,
-                Transition::Start { request: digest },
-                &clock.now(),
-            )?;
-            return Ok(Step::ApplicationStep { task, request });
-        }
+        // Every consequential run waits for the user, whoever performs it.
         if request.approval == ApprovalNeed::Required {
             project.transition_task(
                 execution.id,
                 task,
-                Transition::AwaitApproval { request: digest },
+                Transition::AwaitApproval {
+                    request: request.digest(),
+                },
                 &clock.now(),
             )?;
             return Ok(Step::NeedsApproval { task, request });
@@ -314,6 +309,13 @@ impl<'a> Orchestrator<'a> {
             },
             &clock.now(),
         )?;
+        // A step of the application is performed by the application.
+        if let Action::Application(_) = request.action {
+            return Ok(Step::ApplicationStep {
+                task,
+                request: request.clone(),
+            });
+        }
         let result = {
             let mut audit = ProjectAudit {
                 project,

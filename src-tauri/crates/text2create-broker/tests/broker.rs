@@ -803,3 +803,31 @@ fn a_stored_approval_lets_one_consequential_run_through_and_the_log_records_it()
         request.description()
     );
 }
+
+#[test]
+fn the_files_directory_is_created_if_missing_and_never_a_link() {
+    let setup = setup("workdir");
+    let broker = setup.broker();
+    let plan = plan(approved(), &[("test.compile", "firmware/fan/fan.ino")]);
+    let mut audit = Vec::new();
+    let request = broker
+        .prepare(&plan, first_task(&plan), &mut audit)
+        .unwrap();
+    // A new project has no files yet.
+    fs::remove_dir_all(setup.project.join("files")).unwrap();
+    assert!(broker.run(&request, None, &mut audit).unwrap().succeeded());
+    assert!(setup.project.join("files").is_dir());
+
+    // A link in place of the directory is refused, by the check of the
+    // files given to the program or by the check of the directory.
+    fs::remove_dir_all(setup.project.join("files")).unwrap();
+    let elsewhere = setup.root.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, setup.project.join("files")).unwrap();
+    assert!(matches!(
+        broker.run(&request, None, &mut audit),
+        Err(BrokerError::WorkingDirectory(_) | BrokerError::Path { .. })
+    ));
+    assert!(matches!(audit.last(), Some(AuditEvent::Refused { .. })));
+    assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+}

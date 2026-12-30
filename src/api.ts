@@ -608,6 +608,135 @@ export function generatePlan(
   return invoke<PlanGeneration>("generate_plan", { id, project, events });
 }
 
+// ------------------------------------------------------------- executions
+
+/** The state of the latest attempt of a task in an execution (ADR-0035). */
+export type TaskRunState =
+  | { state: "pending" }
+  | { state: "waiting_for_approval"; request: string }
+  | { state: "running"; request: string }
+  | { state: "succeeded"; request: string }
+  | { state: "failed"; reason: string; request: string | null }
+  | { state: "cancelled"; reason: string }
+  | { state: "skipped"; reason: string };
+
+export type TaskRun = TaskRunState & {
+  task: string;
+  run: string;
+  attempt: number;
+  updated_at: string;
+};
+
+/** An execution of an approved plan, with each task's latest attempt. */
+export interface Execution {
+  id: number;
+  plan: string;
+  state: "running" | "paused" | "finished";
+  started_at: string;
+  updated_at: string;
+  tasks: TaskRun[];
+}
+
+/** Exactly what a run that needs the user's approval would do (ADR-0034). */
+export interface RunApproval {
+  task: string;
+  /** The digest that names the request; a decision must name it. */
+  request: string;
+  tool: string;
+  version: number;
+  impact: "read_only" | "project_change" | "consequential";
+  program: string | null;
+  program_digest: string | null;
+  args: string[];
+  working_directory: string | null;
+  reads: string[];
+  writes: string[];
+  network: string[];
+  hardware: ("serial_port" | "usb_device")[];
+  ai_model: boolean;
+}
+
+/** Why `runExecution` stopped, with the execution as it is now. */
+export type ExecutionRun = (
+  | { outcome: "needs_approval"; approvals: RunApproval[] }
+  | { outcome: "paused" }
+  | { outcome: "blocked"; tasks: string[] }
+  | { outcome: "finished" }
+) & { execution: Execution };
+
+/** A task of the execution ended. */
+export interface ExecutionEvent {
+  type: "task_ended";
+  task: string;
+  state: TaskRunState["state"];
+  reason: string | null;
+  output: {
+    exit_code: number | null;
+    stdout: string;
+    stderr: string;
+    truncated: boolean;
+  } | null;
+}
+
+/** Starts an execution of the approved plan `plan` of the open project. */
+export function startExecution(project: string, plan: string): Promise<Execution> {
+  return invoke<Execution>("start_execution", { project, plan });
+}
+
+/** The unfinished execution of the open project, if there is one. */
+export function currentExecution(project: string): Promise<Execution | null> {
+  return invoke<Execution | null>("current_execution", { project });
+}
+
+/**
+ * Runs the execution of the open project until the user is needed. Every
+ * task that ends is reported to `onEvent`.
+ */
+export function runExecution(
+  project: string,
+  onEvent: (event: ExecutionEvent) => void,
+): Promise<ExecutionRun> {
+  const events = new Channel<ExecutionEvent>(onEvent);
+  return invoke<ExecutionRun>("run_execution", { project, events });
+}
+
+/**
+ * Stores the user's decision about a run that waits for approval. `request`
+ * is the digest of the `RunApproval` the user saw; a run that changed since
+ * is refused.
+ */
+export function decideRun(
+  project: string,
+  task: string,
+  request: string,
+  decision: "approve" | "reject",
+): Promise<Execution> {
+  return invoke<Execution>("decide_run", { project, task, request, decision });
+}
+
+export function pauseExecution(project: string): Promise<Execution> {
+  return invoke<Execution>("pause_execution", { project });
+}
+
+export function resumeExecution(project: string): Promise<Execution> {
+  return invoke<Execution>("resume_execution", { project });
+}
+
+/** Cancels every task that has not started and finishes the execution. */
+export function cancelExecution(project: string): Promise<Execution> {
+  return invoke<Execution>("cancel_execution", { project });
+}
+
+/** Cancels a task that has not started. */
+export function cancelTask(project: string, task: string): Promise<Execution> {
+  return invoke<Execution>("cancel_task", { project, task });
+}
+
+/** Makes a new attempt of a failed or cancelled task. */
+export function retryTask(project: string, task: string): Promise<Execution> {
+  return invoke<Execution>("retry_task", { project, task });
+}
+
 /**
  * The message of a rejected command. Rust commands reject with a string, and
  * AI requests with an `AiFailure`.
