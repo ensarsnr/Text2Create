@@ -4,19 +4,23 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import type { InvokeArgs } from "@tauri-apps/api/core";
+import type { Channel, InvokeArgs } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "./App";
 import type {
   Artifact,
   ArtifactCheck,
   ArtifactStatus,
+  Execution,
+  ExecutionEvent,
   History,
   Plan,
   ProjectList,
   ProjectView,
   ProvenanceRecord,
   RollbackPlan,
+  RunApproval,
+  TaskRun,
 } from "./api";
 
 type Handler = (args: InvokeArgs | undefined) => unknown;
@@ -990,6 +994,7 @@ describe("requirement decisions and plans", () => {
       list_projects: () => projects,
       open_project: () => confirmedView([draftPlan()]),
       decide_plan: () => confirmedView([draftPlan({ state: "approved", by: EDITED })]),
+      current_execution: () => null,
     });
     render(<App />);
     await openFanController();
@@ -1055,5 +1060,237 @@ describe("requirement decisions and plans", () => {
     expect(screen.getByRole("heading", { level: 2, name: "Review the draft plan" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /Show plan/ }));
     expect(screen.getByRole("listitem", { name: "Write the fan firmware." })).toBeTruthy();
+  });
+});
+
+describe("running an approved plan", () => {
+  const TASK_1 = `tsk_${uuid(61)}`;
+  const TASK_2 = `tsk_${uuid(62)}`;
+  const approvedView = () => confirmedView([draftPlan({ state: "approved", by: EDITED })]);
+
+  function run(task: string, rest: Partial<TaskRun> & Pick<TaskRun, "state">): TaskRun {
+    return {
+      task,
+      run: `run_${task.slice(4)}`,
+      attempt: 1,
+      updated_at: "2026-12-30T10:00:00.000Z",
+      ...rest,
+    } as TaskRun;
+  }
+
+  function execution(tasks: TaskRun[], state: Execution["state"] = "running"): Execution {
+    return {
+      id: 1,
+      plan: PLAN_ID,
+      state,
+      started_at: "2026-12-30T10:00:00.000Z",
+      updated_at: "2026-12-30T10:01:00.000Z",
+      tasks,
+    };
+  }
+
+  const approval: RunApproval = {
+    task: TASK_1,
+    request: digest("c"),
+    tool: "embedded.flash_firmware",
+    version: 1,
+    impact: "consequential",
+    program: "/opt/tools/flasher",
+    program_digest: digest("d"),
+    args: ["--port", "/dev/cu.usbserial", "/projects/p/files/build/fan.bin"],
+    working_directory: "/projects/p/files",
+    reads: ["build/fan.bin"],
+    writes: [],
+    network: [],
+    hardware: ["serial_port"],
+    ai_model: false,
+  };
+
+  function send(args: InvokeArgs | undefined, event: ExecutionEvent) {
+    ((args as Record<string, unknown>).events as Channel<ExecutionEvent>).onmessage(event);
+  }
+
+  it("runs the plan, shows each task as it ends, and its output", async () => {
+    const pending = execution([run(TASK_1, { state: "pending" }), run(TASK_2, { state: "pending" })]);
+    const done = execution(
+      [
+        run(TASK_1, { state: "succeeded", request: digest("a") }),
+        run(TASK_2, { state: "succeeded", request: digest("b") }),
+      ],
+      "finished",
+    );
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => approvedView(),
+      current_execution: () => null,
+      start_execution: () => pending,
+      run_execution: (args) => {
+        send(args, {
+          type: "task_ended",
+          task: TASK_1,
+          state: "succeeded",
+          reason: null,
+          output: { exit_code: 0, stdout: "Sketch uses 1024 bytes.", stderr: "", truncated: false },
+        });
+        return { outcome: "finished", execution: done };
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(await screen.findByRole("button", { name: "Run plan" }));
+
+    expect(
+      await screen.findByText("Every task succeeded or was skipped. The execution has finished."),
+    ).toBeTruthy();
+    const panel = screen.getByRole("region", { name: "Execution" });
+    expect(within(panel).getByText("Finished")).toBeTruthy();
+    expect(within(panel).getAllByText("Done")).toHaveLength(2);
+    expect(within(panel).getByText(/Output of Write the sketch \(exit code 0\)/)).toBeTruthy();
+    expect(within(panel).getByText("Sketch uses 1024 bytes.")).toBeTruthy();
+    expect(calls.find((c) => c.cmd === "start_execution")?.args).toEqual({
+      project: PROJECT_ID,
+      plan: PLAN_ID,
+    });
+    expect((calls.find((c) => c.cmd === "run_execution")?.args as { project: string }).project).toBe(
+      PROJECT_ID,
+    );
+  });
+
+  it("shows a run that needs approval exactly and sends the decision for it", async () => {
+    const waiting = execution([
+      run(TASK_1, { state: "waiting_for_approval", request: digest("c") }),
+      run(TASK_2, { state: "pending" }),
+    ]);
+    const done = execution(
+      [
+        run(TASK_1, { state: "succeeded", request: digest("c") }),
+        run(TASK_2, { state: "succeeded", request: digest("e") }),
+      ],
+      "finished",
+    );
+    let decided = false;
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => approvedView(),
+      current_execution: () => waiting,
+      run_execution: () =>
+        decided
+          ? { outcome: "finished", execution: done }
+          : { outcome: "needs_approval", approvals: [approval], execution: waiting },
+      decide_run: () => {
+        decided = true;
+        return waiting;
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    // An execution found after a restart can be continued.
+    expect(await screen.findByText("Waits for your approval")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Allow this run?" });
+    expect(within(dialog).getByText(/has effects outside the project/)).toBeTruthy();
+    expect(within(dialog).getByText("/opt/tools/flasher")).toBeTruthy();
+    expect(within(dialog).getByText("/dev/cu.usbserial")).toBeTruthy();
+    expect(within(dialog).getByText("/projects/p/files")).toBeTruthy();
+    expect(within(dialog).getByText("A serial port")).toBeTruthy();
+    expect(within(dialog).getByText(digest("d"))).toBeTruthy();
+    expect(calls.some((c) => c.cmd === "decide_run")).toBe(false);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Allow" }));
+    expect(
+      await screen.findByText("Every task succeeded or was skipped. The execution has finished."),
+    ).toBeTruthy();
+    expect(calls.find((c) => c.cmd === "decide_run")?.args).toEqual({
+      project: PROJECT_ID,
+      task: TASK_1,
+      request: digest("c"),
+      decision: "approve",
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps the dialog and explains when the run changed after it was shown", async () => {
+    const waiting = execution([run(TASK_1, { state: "waiting_for_approval", request: digest("c") })]);
+    mockCommands({
+      list_projects: () => projects,
+      open_project: () => approvedView(),
+      current_execution: () => waiting,
+      run_execution: () => ({ outcome: "needs_approval", approvals: [approval], execution: waiting }),
+      decide_run: () => {
+        throw "The run changed after it was shown. Review it again.";
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    const dialog = await screen.findByRole("dialog", { name: "Allow this run?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reject" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The run changed after it was shown. Review it again.",
+    );
+    expect(screen.getByRole("dialog", { name: "Allow this run?" })).toBeTruthy();
+  });
+
+  it("retries a failed task and cancels the execution", async () => {
+    const blocked = execution([
+      run(TASK_1, { state: "failed", reason: "The program ended with exit code 1.", request: digest("a") }),
+      run(TASK_2, { state: "pending" }),
+    ]);
+    const retried = execution([
+      run(TASK_1, { state: "pending", attempt: 2, run: "run_retry" }),
+      run(TASK_2, { state: "pending" }),
+    ]);
+    const cancelled = execution(
+      [
+        run(TASK_1, { state: "cancelled", attempt: 2, run: "run_retry", reason: "You cancelled the execution." }),
+        run(TASK_2, { state: "cancelled", reason: "You cancelled the execution." }),
+      ],
+      "finished",
+    );
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => approvedView(),
+      current_execution: () => blocked,
+      retry_task: () => retried,
+      cancel_execution: () => cancelled,
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    expect(await screen.findByText("The program ended with exit code 1.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry Write the sketch" }));
+    expect(await screen.findByText("Attempt 2")).toBeTruthy();
+    expect(calls.find((c) => c.cmd === "retry_task")?.args).toEqual({ project: PROJECT_ID, task: TASK_1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel execution" }));
+    expect(await screen.findByText("Finished")).toBeTruthy();
+    expect(screen.getAllByText("You cancelled the execution.")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Cancel execution" })).toBeNull();
+  });
+
+  it("pauses and resumes the execution", async () => {
+    const pending = execution([run(TASK_1, { state: "pending" })]);
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => approvedView(),
+      current_execution: () => pending,
+      pause_execution: () => ({ ...pending, state: "paused" }),
+      resume_execution: () => pending,
+      run_execution: () => ({ outcome: "paused", execution: { ...pending, state: "paused" } }),
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
+    expect(await screen.findByText("Paused")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(
+      await screen.findByText("The execution is paused. No task starts until you resume it."),
+    ).toBeTruthy();
+    expect(calls.filter((c) => c.cmd === "run_execution")).toHaveLength(1);
   });
 });

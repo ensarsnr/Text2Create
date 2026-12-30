@@ -1548,3 +1548,153 @@ select:focus-visible {
 .confirm p {
   margin: 0 0 8px;
 }
+
+/* Execution of an approved plan (#29) */
+
+.execution {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.execution-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.execution-header h4 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.execution-state-running {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.execution-state-paused {
+  color: var(--warning);
+  background: var(--warning-background);
+}
+
+.execution-state-finished {
+  color: var(--success);
+  background: var(--success-background);
+}
+
+.task-runs {
+  list-style: none;
+  margin: 0.75rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.task-run {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+
+.task-run p {
+  margin: 0;
+}
+
+.task-run .actions {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.task-run-running,
+.task-run-waiting_for_approval {
+  border-left-color: var(--accent);
+}
+
+.task-run-succeeded {
+  border-left-color: var(--success);
+}
+
+.task-run-failed {
+  border-left-color: var(--error);
+}
+
+.task-run-cancelled,
+.task-run-skipped {
+  border-left-color: var(--faint);
+}
+
+.outputs details {
+  margin-top: 0.5rem;
+}
+
+.outputs summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.output {
+  max-height: 16rem;
+  overflow: auto;
+  margin: 0.5rem 0 0;
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  background: var(--neutral-background);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.error-output {
+  color: var(--error);
+}
+
+.approval {
+  margin-top: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--warning-background);
+  box-shadow: var(--shadow-raised);
+}
+
+.approval h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 0.5rem;
+  color: var(--warning);
+}
+
+.approval-details {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.75rem 0;
+}
+
+.approval-row {
+  display: grid;
+  grid-template-columns: 9rem 1fr;
+  gap: 0.75rem;
+}
+
+.approval-row dt {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.approval-row dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.args {
+  margin: 0;
+  padding-left: 1.25rem;
+}
