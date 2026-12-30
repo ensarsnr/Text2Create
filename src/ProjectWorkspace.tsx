@@ -415,8 +415,8 @@ function NextStep({
     };
   } else if (state("approved")) {
     step = {
-      title: "The plan is approved",
-      text: "Running plans is not available yet. You can look at the approved plan at any time.",
+      title: "Run the approved plan",
+      text: "Run its tasks from the plan section. Runs with effects outside the project ask for your approval first.",
       action: "Show plan",
       section: "plan",
     };

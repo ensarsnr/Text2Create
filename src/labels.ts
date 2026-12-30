@@ -10,6 +10,7 @@ import type {
   Requirement,
   RequirementOrigin,
   RequirementStatus,
+  TaskRunState,
 } from "./api";
 
 const dateFormat = new Intl.DateTimeFormat("en-US", {
@@ -84,6 +85,26 @@ export function requirementStatusLabel(status: RequirementStatus): string {
       return "Rejected";
     case "superseded":
       return "Superseded";
+  }
+}
+
+/** The state of a task's latest attempt in an execution. */
+export function taskRunLabel(run: TaskRunState): string {
+  switch (run.state) {
+    case "pending":
+      return "Not started";
+    case "waiting_for_approval":
+      return "Waits for your approval";
+    case "running":
+      return "Running";
+    case "succeeded":
+      return "Done";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    case "skipped":
+      return "Skipped";
   }
 }
 

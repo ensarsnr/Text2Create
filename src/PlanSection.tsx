@@ -1,16 +1,18 @@
-// The plan section (#29, first part): generate a draft plan for the
-// confirmed requirements with the AI model (ADR-0033), review its tasks,
-// and approve or archive it (ADR-0031). Running a plan is not available yet.
+// The plan section (#29): generate a draft plan for the confirmed
+// requirements with the AI model (ADR-0033), review its tasks, approve or
+// archive it (ADR-0031), and run an approved plan (ExecutionPanel, ADR-0035).
 //
 // Model output is shown as text, never as HTML.
 
 import { useEffect, useRef, useState } from "react";
 import {
   cancelAiRequest,
+  currentExecution,
   decidePlan,
   errorMessage,
   generatePlan,
   isAiFailure,
+  type Execution,
   type Plan,
   type ProjectView,
   type ProvenanceRecord,
@@ -21,6 +23,7 @@ import { Icon } from "./icons";
 import { actionLabel, actorLabel, findProvenance, planStatusLabel } from "./labels";
 import { Detail, Details, EmptyState, ProvenanceDetail } from "./Records";
 import { DateText } from "./DateText";
+import { ExecutionPanel } from "./ExecutionPanel";
 
 interface Props {
   project: ProjectView;
@@ -52,6 +55,26 @@ export function PlanSection({ project, changeable, onChanged, onRequirements }: 
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [error, setError] = useState<string | null>(null);
   const runningId = useRef<string | null>(null);
+  const [execution, setExecution] = useState<Execution | null>(null);
+  const [executionError, setExecutionError] = useState<string | null>(null);
+  const hasApproved = document.plans.some((p) => p.status.state === "approved");
+
+  // The execution that has not finished, for example after a restart.
+  useEffect(() => {
+    if (!hasApproved) return;
+    let current = true;
+    currentExecution(project.id).then(
+      (found) => {
+        if (current && found) setExecution(found);
+      },
+      (failure) => {
+        if (current) setExecutionError(`The execution could not be loaded. ${errorMessage(failure)}`);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [project.id, hasApproved]);
 
   // A request still running when the section closes is cancelled.
   useEffect(
@@ -194,6 +217,11 @@ export function PlanSection({ project, changeable, onChanged, onRequirements }: 
         <h2 id="plans-title">
           Plans <span className="count">({plans.length})</span>
         </h2>
+        {executionError && (
+          <p role="alert" className="message error">
+            {executionError}
+          </p>
+        )}
         {plans.length === 0 ? (
           <EmptyState icon="layers" title="No plans yet">
             Generate a plan to see the steps for the confirmed requirements.
@@ -209,6 +237,11 @@ export function PlanSection({ project, changeable, onChanged, onRequirements }: 
                 provenance={document.provenance}
                 requirementTitles={requirementTitles}
                 onChanged={onChanged}
+                execution={execution?.plan === plan.id ? execution : null}
+                otherUnfinished={
+                  execution !== null && execution.plan !== plan.id && execution.state !== "finished"
+                }
+                onExecution={setExecution}
               />
             ))}
           </ul>
@@ -239,6 +272,9 @@ function PlanItem({
   provenance,
   requirementTitles,
   onChanged,
+  execution,
+  otherUnfinished,
+  onExecution,
 }: {
   plan: Plan;
   projectId: string;
@@ -246,6 +282,9 @@ function PlanItem({
   provenance: ProvenanceRecord[];
   requirementTitles: Map<string, Requirement["title"]>;
   onChanged: (project: ProjectView) => void;
+  execution: Execution | null;
+  otherUnfinished: boolean;
+  onExecution: (execution: Execution) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -296,9 +335,17 @@ function PlanItem({
       </ol>
 
       {state === "approved" && (
-        <p className="muted small">
-          This plan is approved and can no longer change. Running plans is not available yet.
-        </p>
+        <>
+          <p className="muted small">This plan is approved and can no longer change.</p>
+          <ExecutionPanel
+            projectId={projectId}
+            plan={plan}
+            execution={execution}
+            otherUnfinished={otherUnfinished}
+            changeable={changeable}
+            onExecution={onExecution}
+          />
+        </>
       )}
       {error && (
         <p role="alert" className="message error">
