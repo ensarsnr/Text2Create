@@ -242,7 +242,8 @@ impl Tool for RenderStl {
             Arg::Path(model.clone()),
         ];
         run.reads = vec![model];
-        run.writes = vec![mesh];
+        run.writes = vec![mesh.clone()];
+        run.artifacts = vec![(mesh, kind("cad3d.stl_mesh"))];
         Ok(Run::Program(run))
     }
 }
@@ -379,6 +380,10 @@ mod tests {
         );
         assert_eq!(invocation.reads, vec![path("models/box.scad")]);
         assert_eq!(invocation.writes, vec![path("models/box.stl")]);
+        assert_eq!(
+            invocation.artifacts,
+            vec![(path("models/box.stl"), kind("cad3d.stl_mesh"))]
+        );
         assert!(invocation.network.is_empty() && invocation.hardware.is_empty());
     }
 

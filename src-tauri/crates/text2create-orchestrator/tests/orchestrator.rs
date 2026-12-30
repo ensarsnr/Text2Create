@@ -336,8 +336,8 @@ impl Env {
 
     /// One step of the execution.
     fn step(&mut self, project: &mut OpenProject, execution: ExecutionId) -> Step {
-        self.with(project, |o, p, clock, _| {
-            o.step(p, execution, clock).unwrap()
+        self.with(project, |o, p, clock, ids| {
+            o.step(p, execution, clock, ids).unwrap()
         })
     }
 

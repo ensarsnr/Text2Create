@@ -1841,3 +1841,111 @@ fn a_failed_save_changes_nothing_and_the_rollback_can_be_retried() {
     assert_files_match_records(&mut env);
     assert_saved(&mut env);
 }
+
+/// Records the file at `path` as a program's output of kind `kind`.
+fn record_output(env: &mut Env, path: &str, kind: &str) -> Result<ArtifactId, StoreError> {
+    // A task run's source needs a plan; the orchestrator's tests use one.
+    let source = Source::system_import(Text::try_from("test.render".to_owned()).unwrap());
+    let kind = text2create_ir::scalar::Kind::try_from(kind.to_owned()).unwrap();
+    env.project.as_mut().unwrap().record_output(
+        &source,
+        &ProjectPath::try_from(path.to_owned()).unwrap(),
+        kind,
+        Vec::new(),
+        &mut env.clock,
+        &mut env.ids,
+    )
+}
+
+#[test]
+fn a_program_output_is_recorded_as_an_artifact_of_the_tool() {
+    let mut env = Env::new();
+    let files = env.files();
+    fs::create_dir_all(files.join("models")).unwrap();
+    fs::write(files.join("models/box.stl"), b"solid a").unwrap();
+
+    let id = record_output(&mut env, "models/box.stl", "core.document").unwrap();
+    let artifact = env
+        .project()
+        .project()
+        .document()
+        .artifacts
+        .iter()
+        .find(|a| a.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(artifact.kind.as_str(), "core.document");
+    assert_eq!(
+        artifact.ownership,
+        text2create_ir::model::Ownership::ToolOutput
+    );
+    assert_eq!(
+        artifact.content.as_ref().unwrap().digest,
+        digest(b"solid a")
+    );
+    let record = env
+        .project()
+        .project()
+        .document()
+        .provenance
+        .iter()
+        .find(|p| p.id == artifact.provenance.modified)
+        .cloned()
+        .unwrap();
+    assert!(
+        matches!(&record.actor, Actor::System { component } if component.as_str() == "test.render")
+    );
+    assert!(matches!(record.activity, Activity::Import {}));
+    // The file is recorded as it is, not rewritten.
+    assert_eq!(fs::read(files.join("models/box.stl")).unwrap(), b"solid a");
+
+    // A later run that writes other content records it.
+    fs::write(files.join("models/box.stl"), b"solid b").unwrap();
+    assert_eq!(
+        record_output(&mut env, "models/box.stl", "core.document").unwrap(),
+        id
+    );
+    let content = env
+        .project()
+        .project()
+        .document()
+        .artifacts
+        .iter()
+        .find(|a| a.id == id)
+        .and_then(|a| a.content.clone())
+        .unwrap();
+    assert_eq!(content.digest, digest(b"solid b"));
+    assert_eq!(env.project().read_artifact(id).unwrap().bytes, b"solid b");
+}
+
+#[test]
+fn a_missing_linked_or_other_output_is_not_recorded() {
+    let mut env = Env::new();
+    let files = env.files();
+    fs::create_dir_all(files.join("models")).unwrap();
+    let before = env.project().project().document().artifacts.len();
+    assert!(matches!(
+        record_output(&mut env, "models/missing.stl", "core.document"),
+        Err(StoreError::Artifact(ArtifactError::Missing { .. }))
+    ));
+
+    let outside = env.dir.0.join("outside.stl");
+    fs::write(&outside, b"secret").unwrap();
+    symlink(&outside, files.join("models/link.stl")).unwrap();
+    assert!(matches!(
+        record_output(&mut env, "models/link.stl", "core.document"),
+        Err(StoreError::Artifact(ArtifactError::SymbolicLink { .. }))
+    ));
+
+    // A file the project records as another kind.
+    let artifact = env.add("models/doc.stl", "generated");
+    env.create(artifact, b"text").unwrap();
+    assert!(matches!(
+        record_output(&mut env, "models/doc.stl", "test.mesh"),
+        Err(StoreError::Artifact(ArtifactError::OtherKind { kind, .. })) if kind.as_str() == "core.document"
+    ));
+    assert_eq!(
+        env.project().project().document().artifacts.len(),
+        before + 1
+    );
+}

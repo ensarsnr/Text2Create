@@ -61,7 +61,7 @@ use text2create_ir::Applied;
 use text2create_ir::change::{ChangeSet, Operation, Ref};
 use text2create_ir::ids::ArtifactId;
 use text2create_ir::model::{Actor, Artifact, InputRef, Ownership};
-use text2create_ir::scalar::{Digest, ProjectPath};
+use text2create_ir::scalar::{Digest, Kind, ProjectPath};
 use text2create_ir::source::{Clock, IdGenerator, Source};
 
 /// Directory inside a project directory that holds the artifact files.
@@ -69,6 +69,9 @@ pub const FILES_DIRECTORY: &str = "files";
 
 /// Directory inside a project directory for content that is not in place yet.
 pub const STAGING_DIRECTORY: &str = ".staging";
+
+/// The largest program output that [`OpenProject::record_output`] records.
+pub const MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Why an artifact file operation failed. Paths in messages are relative to
 /// the project directory.
@@ -113,6 +116,12 @@ pub enum ArtifactError {
     /// system, such as the default macOS file system.
     #[error("artifact path `{path}` refers to the same file as the path of artifact `{other}`")]
     PathConflict { path: String, other: ArtifactId },
+    /// A program's output is at the path of an artifact of another kind.
+    #[error("artifact path `{path}` is an artifact of kind `{}`, not of the program's output", kind.as_str())]
+    OtherKind { path: String, kind: Kind },
+    /// A program's output is larger than [`MAX_OUTPUT_BYTES`].
+    #[error("artifact file `{path}` is larger than 256 MiB and was not recorded")]
+    TooLarge { path: String },
     #[error("permission denied for `{at}`: {source}")]
     PermissionDenied {
         at: String,
@@ -307,6 +316,95 @@ impl OpenProject {
                 Err(error)
             }
         }
+    }
+
+    /// Records the file that a program wrote at `path` as the content of
+    /// the artifact of kind `kind` at that path, with `source` (the tool and
+    /// its task run) as its producer and `inputs` as what it was derived
+    /// from. The artifact is added first, owned by tools, if the project has
+    /// none at `path`. The file is read without following symbolic links and
+    /// is not rewritten; only its content is recorded, as by
+    /// [`OpenProject::write_artifact`]. Returns the artifact.
+    pub fn record_output(
+        &mut self,
+        source: &Source,
+        path: &ProjectPath,
+        kind: Kind,
+        inputs: Vec<InputRef>,
+        clock: &mut dyn Clock,
+        ids: &mut dyn IdGenerator,
+    ) -> Result<ArtifactId, StoreError> {
+        let at = path.as_str();
+        let bytes = {
+            let files = open_files(self.directory(), false)?;
+            let (parent, name) = parent_of(&files, at, false)?;
+            let file = open_file(&parent, name, at)?.ok_or_else(|| ArtifactError::Missing {
+                path: files_path(at),
+            })?;
+            let mut bytes = Vec::new();
+            file.take(MAX_OUTPUT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|source| io_error(files_path(at), source))?;
+            if bytes.len() as u64 > MAX_OUTPUT_BYTES {
+                return Err(ArtifactError::TooLarge {
+                    path: files_path(at),
+                }
+                .into());
+            }
+            bytes
+        };
+        let find = |project: &Self| {
+            project
+                .project()
+                .document()
+                .artifacts
+                .iter()
+                .find(|a| &a.path == path)
+                .cloned()
+        };
+        let artifact = match find(self) {
+            Some(artifact) if artifact.kind != kind => {
+                return Err(ArtifactError::OtherKind {
+                    path: files_path(at),
+                    kind: artifact.kind,
+                }
+                .into());
+            }
+            Some(artifact) => artifact,
+            None => {
+                let changes = ChangeSet {
+                    inputs: inputs.clone(),
+                    operations: vec![Operation::AddArtifact {
+                        temp: None,
+                        kind,
+                        path: path.clone(),
+                        ownership: Ownership::ToolOutput,
+                    }],
+                };
+                self.apply(source, &changes, clock, ids)?;
+                find(self).ok_or(ArtifactError::Missing {
+                    path: files_path(at),
+                })?
+            }
+        };
+        let mode = match &artifact.content {
+            Some(content) => WriteMode::Replace {
+                expected: content.digest.clone(),
+            },
+            None => WriteMode::Create,
+        };
+        self.write_artifact(
+            source,
+            ArtifactWrite {
+                artifact: artifact.id,
+                bytes: &bytes,
+                mode,
+                inputs,
+            },
+            clock,
+            ids,
+        )?;
+        Ok(artifact.id)
     }
 
     /// Reads an artifact's file. Symbolic links are not followed.

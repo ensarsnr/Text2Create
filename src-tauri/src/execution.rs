@@ -440,11 +440,11 @@ impl ProjectService {
     fn execution_step(&mut self, id: &str, tools: &Tools) -> Result<Next, String> {
         self.check_changeable(id)?;
         let execution = self.unfinished(id)?;
-        let (project, clock, _) = self.parts(id)?;
+        let (project, clock, ids) = self.parts(id)?;
         let broker = tools.broker(project)?;
         let orchestrator = Orchestrator::new(&broker);
         let step = orchestrator
-            .step(project, execution, clock)
+            .step(project, execution, clock, ids)
             .map_err(|e| e.to_string())?;
         let stop = |outcome| Next::Stop(outcome, execution);
         Ok(match step {

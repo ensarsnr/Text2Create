@@ -378,6 +378,30 @@ mod tests {
         // The confirmed requirement is the input.
         assert_eq!(record.inputs.len(), 1);
 
+        // The mesh is an artifact of the render, derived from the source.
+        let mesh = &document.artifacts[1];
+        assert_eq!(mesh.kind.as_str(), "cad3d.stl_mesh");
+        assert_eq!(mesh.path.as_str(), "models/box.stl");
+        assert_eq!(mesh.ownership, text2create_ir::model::Ownership::ToolOutput);
+        let record = document
+            .provenance
+            .iter()
+            .find(|p| p.id == mesh.provenance.modified)
+            .unwrap();
+        assert!(
+            matches!(&record.actor, Actor::Tool { name, version } if name.as_str() == "cad3d.openscad.render" && version.as_str() == "1")
+        );
+        let render = document.plans[0].tasks[1].id;
+        assert!(matches!(record.activity, Activity::TaskRun { task: t, .. } if t == render));
+        assert_eq!(
+            record.inputs[0].record,
+            text2create_ir::ids::RecordRef::Artifact(artifact.id)
+        );
+        assert_eq!(
+            record.inputs[0].digest,
+            artifact.content.as_ref().map(|c| c.digest.clone())
+        );
+
         // The prompt was sent with the requirement, and the key reached only
         // the provider.
         let sent = &setup.fake.requests()[0];
@@ -446,6 +470,31 @@ mod tests {
             output
                 .stderr
                 .contains("Parser error in file box.scad, line 4")
+        );
+    }
+
+    #[test]
+    fn a_render_that_writes_no_mesh_fails() {
+        let setup = setup("no-mesh", "#!/bin/sh\nexit 0\n");
+        setup.fake.push_text([answer(SOURCE).as_str()]);
+        let (outcome, events) = setup.run();
+        assert!(matches!(outcome, RunOutcome::Blocked { .. }), "{outcome:?}");
+        assert_eq!(
+            ended(&events)[1],
+            (
+                "failed".to_owned(),
+                Some("The program ended without writing `models/box.stl`.".to_owned())
+            )
+        );
+        let projects = setup.projects.lock().unwrap();
+        assert_eq!(
+            projects
+                .current(&setup.project)
+                .unwrap()
+                .document
+                .artifacts
+                .len(),
+            1
         );
     }
 
