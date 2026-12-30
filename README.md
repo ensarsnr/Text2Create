@@ -3,8 +3,8 @@
 Text2Create is an open-source, AI-powered creation and execution platform. Its goal is to turn natural-language instructions into real projects, creations, and executable tasks.
 
 > [!IMPORTANT]
-> **Project status: Early development — Application Foundation (Milestone 1).**
-> The repository contains an early desktop application (Tauri 2, React, TypeScript, Rust) in which projects can be created, opened, browsed, and closed. **No AI, planning, or tool execution features are implemented.** Unless stated otherwise, every capability described below is planned, not implemented. See [Project Status](docs/PROJECT_STATUS.md) for details.
+> **Project status: Early development — Task Orchestration and Execution (Milestone 4).**
+> The repository contains an early desktop application (Tauri 2, React, TypeScript, Rust). Projects can be created, browsed, and rolled back. AI models (OpenAI, Gemini, or Ollama on this Mac or another computer in your Tailscale network) find requirements in a description, ask clarifying questions, and propose plans, and approved plans can be run with approvals, time limits, and stopping. **No engineering tool is integrated yet**, so running a plan does not build anything: firmware and 3D model generation are the next steps (#33, #34, #102). Unless stated otherwise, every capability described below is planned, not implemented. See [Project Status](docs/PROJECT_STATUS.md) for details.
 
 ## Installation
 

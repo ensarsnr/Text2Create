@@ -7,11 +7,11 @@
 | # | Milestone | Status |
 | --- | --- | --- |
 | 0 | Repository Foundation | Done |
-| 1 | Application Foundation | In progress |
-| 2 | Project Core and Project IR | In progress |
-| 3 | AI Provider Layer | In progress |
-| 4 | Task Orchestration and Execution | Planned |
-| 5 | First Engineering Workflow | Planned |
+| 1 | Application Foundation | Done |
+| 2 | Project Core and Project IR | Done |
+| 3 | AI Provider Layer | Done |
+| 4 | Task Orchestration and Execution | In progress |
+| 5 | First Engineering Workflow | In progress |
 | 6 | Validation and Reliability | Planned |
 | 7 | Public Alpha | Planned |
 
@@ -85,6 +85,7 @@
 - Select one concrete workflow in electronics or embedded systems (for example a simple microcontroller project with firmware build, or a circuit with simulation)
 - Integrate only the tools that workflow requires, chosen from the candidates: KiCad, ngspice, Arduino CLI, ESP-IDF
 - Run the full workflow: Describe → Understand → Plan → Create → Execute → Verify → Improve
+- A text-to-3D workflow next to it: the AI model writes an OpenSCAD model from the requirements, and OpenSCAD renders it to an STL file ([#102](https://github.com/ensarsnr/Text2Create/issues/102))
 
 **Done when:** the selected workflow works end to end on macOS for a documented example project.
 
@@ -113,4 +114,4 @@
 
 ## Beyond the Alpha
 
-Possible future directions, not yet planned in detail: additional engineering domains (robotics simulation, mechanical CAD, 3D modeling), additional platforms (Windows, Linux), and additional tool integrations.
+Possible future directions, not yet planned in detail: additional engineering domains (robotics simulation, mechanical CAD, 3D modeling beyond OpenSCAD), additional platforms (Windows, Linux), and additional tool integrations.

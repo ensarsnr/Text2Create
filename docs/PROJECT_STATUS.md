@@ -1,6 +1,6 @@
 # Project Status
 
-**Stage:** Early development — Project Core and Project IR (Milestone 2) and the AI Provider Layer (Milestone 3); one Application Foundation item (Milestone 1) remains open
+**Stage:** Early development — Task Orchestration and Execution (Milestone 4); Milestones 1 to 3 are done
 
 **Last updated:** 2026-12-24
 
@@ -60,9 +60,9 @@ The repository contains documentation, policies, repository tooling, and a minim
 
 ## Current Focus
 
-1. Complete the remaining Milestone 1 validation item (background task with progress events and cancellation), which is part of the task orchestration work in #25.
-2. Collect feedback on the architecture direction, the Project IR concept, and the MVP scope.
-3. Milestone 2: artifact file storage (#13) is implemented. Change history and rollback (#14) are specified in [ADR-0018](DECISIONS.md#adr-0018-project-history-and-rollback); the restore logic of the Project IR, history entries for creation, saved change sets, and saved migrations, retained artifact content, rebuilding verified earlier states from the history (states before the last migration are refused with an explicit error), read-only rollback plans, running an approved rollback of the Project IR and its artifact files, recovery of interrupted rollbacks, and the history screen with plan approval are implemented. Irreversible actions are not recorded yet, because task runs do not exist (#25).
+1. Milestone 4: stored execution logs with redaction (#27, second part), then the validation framework (#28) and the rest of the execution UI (#29).
+2. The first tools: the Arduino CLI adapter (#33) and firmware generation (#34), and a text-to-3D workflow with OpenSCAD (#102).
+3. Collect feedback on the architecture direction, the Project IR concept, and the MVP scope.
 
 ## How to Help Now
 
