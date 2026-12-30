@@ -220,11 +220,11 @@ export function ExecutionPanel({
         <div className="message progress running-note" role="status">
           <span>
             {stopping
-              ? "Stopping the program…"
-              : "Running tasks… Each task that ends appears here. A program that runs longer than its time limit is stopped."}
+              ? "Stopping the running task…"
+              : "Running tasks… Each task that ends appears here. A program that runs longer than its time limit is stopped. A step that uses the AI model can take several minutes with a local model."}
           </span>
           <button type="button" onClick={() => void stopProgram()} disabled={stopping}>
-            Stop the program
+            Stop the running task
           </button>
         </div>
       )}

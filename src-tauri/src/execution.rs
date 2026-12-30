@@ -11,12 +11,16 @@
 //! and refuses the decision if it is no longer the run the user saw. Only
 //! the user's answer creates a decision; nothing from a model reaches it.
 //!
+//! Steps of the application (ADR-0032) are performed by
+//! [`crate::app_steps`] between two locked steps, without the project lock,
+//! because they wait for the AI model; the step's outcome is then recorded.
+//!
 //! **Limits.** The only program tool is OpenSCAD's renderer (#102), found
-//! in [`default_search`]; configurable search directories are #33. The
-//! application cannot perform its own steps yet (#34, #102): such a step
-//! fails with [`STEP_NOT_AVAILABLE`]. The project lock is held while a step
-//! runs, so other project commands wait for it; a running program can be
-//! stopped without it (#27).
+//! in [`default_search`]; configurable search directories are #33. Of the
+//! steps of the application, only writing a 3D model is available (#102);
+//! the others fail with [`STEP_NOT_AVAILABLE`] (#34). The project lock is
+//! held while a program runs, so other project commands wait for it; a
+//! running program or AI step can be stopped without it (#27).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,7 +29,7 @@ use tauri::ipc::Channel;
 use text2create_broker::{
     Action, ApprovalDecision, Broker, Cancellation, ProgramOutput, Programs, RunRequest,
 };
-use text2create_ir::ids::{PlanId, TaskId};
+use text2create_ir::ids::{PlanId, TaskId, TaskRunId};
 use text2create_ir::source::Clock;
 use text2create_orchestrator::{CHANGED, Orchestrator, Step};
 use text2create_store::{
@@ -357,8 +361,21 @@ fn parse<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, String> {
 enum Next {
     /// A task ended; continue.
     Ended(ExecutionEvent),
+    /// A step of the application is running; perform it without the lock.
+    Application(AppStep),
     /// Stop and return to the user.
     Stop(RunOutcome, ExecutionId),
+}
+
+/// A step of the application that the orchestrator handed over: the task
+/// run is recorded as running `request`, and its outcome must be recorded
+/// with the step.
+#[derive(Debug, Clone)]
+pub struct AppStep {
+    pub execution: ExecutionId,
+    pub task: TaskId,
+    pub run: TaskRunId,
+    pub request: RunRequest,
 }
 
 impl ProjectService {
@@ -436,17 +453,19 @@ impl ProjectService {
                 state,
                 output,
             } => Next::Ended(ended(task, &state, output.as_ref())),
-            Step::ApplicationStep { task, .. } => {
-                let run = orchestrator
-                    .finish_application_step(
-                        project,
-                        execution,
-                        task,
-                        Err(STEP_NOT_AVAILABLE.to_owned()),
-                        clock,
-                    )
-                    .map_err(|e| e.to_string())?;
-                Next::Ended(ended(task, &run.state, None))
+            Step::ApplicationStep { task, request } => {
+                let run = project
+                    .execution(execution)
+                    .map_err(|e| e.to_string())?
+                    .task(task)
+                    .map(|t| t.id)
+                    .ok_or("The task of the step is no longer in the execution.")?;
+                Next::Application(AppStep {
+                    execution,
+                    task,
+                    run,
+                    request,
+                })
             }
             Step::NeedsApproval { request, .. } => stop(RunOutcome::NeedsApproval {
                 approvals: vec![approval_view(&request)],
@@ -513,6 +532,23 @@ impl ProjectService {
             }),
             Step::Finished => stop(RunOutcome::Finished),
         })
+    }
+
+    /// Records the outcome of the step of the application `step`: success,
+    /// or a failure with the reason for the user.
+    fn finish_step(
+        &mut self,
+        id: &str,
+        tools: &Tools,
+        step: &AppStep,
+        outcome: Result<(), String>,
+    ) -> Result<ExecutionEvent, String> {
+        let (project, clock, _) = self.parts(id)?;
+        let broker = tools.broker(project)?;
+        let run = Orchestrator::new(&broker)
+            .finish_application_step(project, step.execution, step.task, outcome, clock)
+            .map_err(|e| e.to_string())?;
+        Ok(ended(step.task, &run.state, None))
     }
 
     /// Stores the user's decision about the run of the waiting task `task`
@@ -637,10 +673,13 @@ impl ProjectService {
 /// Runs the unfinished execution of the open project `id` until the user is
 /// needed, reporting every task that ends to `events`. The project lock is
 /// taken for one step at a time, so a pause between steps takes effect.
+/// `perform` performs a step of the application without the lock and
+/// returns its outcome, which is then recorded.
 pub fn run_execution_for(
     projects: &ProjectState,
     tools: &Tools,
     id: &str,
+    perform: &mut dyn FnMut(&AppStep) -> Result<(), String>,
     mut events: impl FnMut(ExecutionEvent) -> bool,
 ) -> Result<RunView, String> {
     loop {
@@ -651,6 +690,11 @@ pub fn run_execution_for(
         match next {
             Next::Ended(event) => {
                 // A closed channel does not stop the execution.
+                let _ = events(event);
+            }
+            Next::Application(step) => {
+                let outcome = perform(&step);
+                let event = lock(projects)?.finish_step(id, tools, &step, outcome)?;
                 let _ = events(event);
             }
             Next::Stop(outcome, execution) => {
@@ -701,10 +745,23 @@ pub async fn run_execution(
         if runner.0.swap(true, Ordering::SeqCst) {
             return Err("The execution is already running.".to_owned());
         }
+        let projects = app.state::<ProjectState>();
+        let settings = app.state::<crate::ai_settings::AiSettingsState>();
+        let running = app.state::<crate::ai_requests::RunningRequests>();
         let result = run_execution_for(
-            &app.state::<ProjectState>(),
+            &projects,
             &app.state::<ToolsState>(),
             &project,
+            &mut |step| {
+                crate::app_steps::perform(
+                    &settings,
+                    &running,
+                    &projects,
+                    &project,
+                    step,
+                    text2create_ai::Limits::default(),
+                )
+            },
             |event| events.send(event).is_ok(),
         );
         runner.0.store(false, Ordering::SeqCst);
@@ -714,12 +771,17 @@ pub async fn run_execution(
     .map_err(|_| "The execution stopped unexpectedly.".to_owned())?
 }
 
-/// Stops the program that is running, if any: it and every process it
-/// started are stopped, and its task fails (#27). The project lock is not
-/// taken, because the running program's step holds it.
+/// Stops the program or the AI request of a step of the application that
+/// is running, if any: a program and every process it started are stopped,
+/// and its task fails (#27). The project lock is not taken, because the
+/// running program's step holds it.
 #[tauri::command]
-pub fn stop_running_task(tools: tauri::State<'_, ToolsState>) {
+pub fn stop_running_task(
+    tools: tauri::State<'_, ToolsState>,
+    running: tauri::State<'_, crate::ai_requests::RunningRequests>,
+) {
     tools.stop.cancel();
+    running.cancel(crate::app_steps::REQUEST_ID);
 }
 
 /// Stores the user's decision about a run that waits for approval.
@@ -926,10 +988,16 @@ mod tests {
 
     fn run(state: &ProjectState, tools: &Tools, id: &str) -> (RunView, Vec<ExecutionEvent>) {
         let mut events = Vec::new();
-        let view = run_execution_for(state, tools, id, |event| {
-            events.push(event);
-            true
-        })
+        let view = run_execution_for(
+            state,
+            tools,
+            id,
+            &mut |_| Err(STEP_NOT_AVAILABLE.to_owned()),
+            |event| {
+                events.push(event);
+                true
+            },
+        )
         .unwrap();
         (view, events)
     }
