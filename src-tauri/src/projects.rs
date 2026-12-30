@@ -14,7 +14,7 @@ use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::{PlanId, ProjectId, RequirementId};
 use text2create_ir::model::{Activity, ProjectDocument, ProvenanceRecord};
 use text2create_ir::scalar::{Digest, Text};
-use text2create_ir::source::{Source, SystemClock, UuidV7Generator};
+use text2create_ir::source::{Clock, Source, SystemClock, UuidV7Generator};
 use text2create_store::{
     ArtifactStatus, FileAction, FoundFile, OpenProject, ProjectStore, RebuildError, RollbackPlan,
     StoreError,
@@ -349,11 +349,17 @@ impl ProjectService {
     pub fn open(&mut self, id: &str) -> Result<ProjectView, String> {
         let id: ProjectId = id.parse().map_err(|e| format!("Project: {e}"))?;
         self.close()?;
-        let project = match self.store.open(id) {
+        let mut project = match self.store.open(id) {
             Ok(project) => project,
             Err(StoreError::NeedsMigration(_)) => return Err(self.migration_required(id)),
             Err(error) => return Err(error.to_string()),
         };
+        // A task run is running in the database only while this application
+        // runs it, so one found now was interrupted (ADR-0035).
+        let now = self.clock.now();
+        project
+            .recover_interrupted_runs(&now)
+            .map_err(|e| e.to_string())?;
         let result = checked_view(&project)?;
         self.current = Some(project);
         Ok(result)
@@ -771,6 +777,8 @@ pub fn recover_project_rollback(
 mod tests {
     use super::*;
     use std::fs;
+    use text2create_ir::scalar::Digest;
+    use text2create_store::{INTERRUPTED, TaskState, Transition};
 
     struct TempDir(PathBuf);
 
@@ -928,6 +936,69 @@ mod tests {
         assert!(matches!(
             rejected.document.requirements[0].status,
             text2create_ir::model::RequirementStatus::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn opening_a_project_fails_the_runs_a_restart_interrupted() {
+        let dir = TempDir::new("interrupted-runs");
+        let mut service = ProjectService::new(dir.0.clone());
+        let id = service.create("Fan", None).unwrap().id;
+        let view = service.apply_user_changes(REQUIREMENT).unwrap();
+        let requirement = &view.document.requirements[0];
+        let rid = requirement.id.to_string();
+        service
+            .decide_requirement(
+                &id,
+                &rid,
+                requirement.provenance.rev,
+                RequirementDecision::Confirm,
+            )
+            .unwrap();
+        let view = service
+            .apply_user_changes(&plan_changes(&rid, "firmware/fan/fan.ino", true))
+            .unwrap();
+        let plan = &view.document.plans[0];
+        let (plan, task) = (plan.id, plan.tasks[0].id);
+        let view = service
+            .decide_plan(
+                &id,
+                &plan.to_string(),
+                view.document.plans[0].provenance.rev,
+                PlanDecision::Approve,
+            )
+            .unwrap();
+        assert!(matches!(
+            view.document.plans[0].status,
+            text2create_ir::model::PlanStatus::Approved { .. }
+        ));
+        // A task starts, and the application stops while it runs.
+        let now = SystemClock.now();
+        let project = service.current.as_mut().unwrap();
+        let execution = project
+            .start_execution(plan, &now, &mut UuidV7Generator)
+            .unwrap()
+            .id;
+        let request = Digest::try_from(format!("sha256:{}", "a".repeat(64))).unwrap();
+        project
+            .transition_task(execution, task, Transition::Start { request }, &now)
+            .unwrap();
+        drop(service);
+
+        let mut service = ProjectService::new(dir.0.clone());
+        service.open(&id).unwrap();
+        let run = service
+            .current
+            .as_ref()
+            .unwrap()
+            .current_execution()
+            .unwrap()
+            .unwrap()
+            .tasks[0]
+            .clone();
+        assert!(matches!(
+            run.state,
+            TaskState::Failed { ref reason, .. } if reason == INTERRUPTED
         ));
     }
 

@@ -102,6 +102,37 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         CHECK ((kind = 'refused') = (reason IS NOT NULL)),
         CHECK (kind = 'finished' OR exit_code IS NULL)
     ) STRICT;",
+    // 6: executions of plans and their task runs (ADR-0035), outside the
+    // Project IR. At most one execution is unfinished. A task run is one
+    // attempt of a task: `position` is the task's position in the plan, and
+    // a retry adds a row with the next `attempt`. `request` is the digest of
+    // the run request once one was made, and `reason` explains a run that
+    // failed, was cancelled, or was skipped.
+    "CREATE TABLE executions (
+        id INTEGER PRIMARY KEY,
+        plan TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('running', 'paused', 'finished')),
+        started_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX executions_unfinished ON executions ((1)) WHERE state != 'finished';
+    CREATE TABLE task_runs (
+        id TEXT PRIMARY KEY,
+        execution INTEGER NOT NULL REFERENCES executions (id),
+        task TEXT NOT NULL,
+        position INTEGER NOT NULL CHECK (position >= 0),
+        attempt INTEGER NOT NULL CHECK (attempt >= 1),
+        state TEXT NOT NULL CHECK (state IN (
+            'pending', 'waiting_for_approval', 'running', 'succeeded', 'failed', 'cancelled', 'skipped'
+        )),
+        request TEXT,
+        reason TEXT,
+        updated_at TEXT NOT NULL,
+        UNIQUE (execution, task, attempt),
+        CHECK (state = 'failed'
+            OR (state IN ('waiting_for_approval', 'running', 'succeeded')) = (request IS NOT NULL)),
+        CHECK ((state IN ('failed', 'cancelled', 'skipped')) = (reason IS NOT NULL))
+    ) STRICT;",
 ];
 
 /// The schema version this build creates and reads.
@@ -411,6 +442,80 @@ mod tests {
                       VALUES ('p', 't', 'r', '{}', 'approved', 't')";
         connection.execute(insert, []).unwrap();
         assert!(connection.execute(insert, []).is_err());
+    }
+
+    #[test]
+    fn a_database_from_before_executions_gets_empty_execution_tables() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        transaction
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        run(&transaction, &MIGRATIONS[..5], 0).unwrap();
+        transaction.commit().unwrap();
+        assert!(table_columns(&connection, "executions").is_empty());
+
+        migrate(&mut connection, Path::new("test")).unwrap();
+        assert_eq!(header(&connection).unwrap().1, SCHEMA_VERSION);
+        assert_eq!(
+            table_columns(&connection, "task_runs"),
+            [
+                "id",
+                "execution",
+                "task",
+                "position",
+                "attempt",
+                "state",
+                "request",
+                "reason",
+                "updated_at"
+            ]
+        );
+        // At most one execution is unfinished.
+        let execution = |state: &str| {
+            connection.execute(
+                "INSERT INTO executions (plan, state, started_at, updated_at) VALUES ('p', ?1, 't', 't')",
+                [state],
+            )
+        };
+        execution("finished").unwrap();
+        execution("finished").unwrap();
+        execution("running").unwrap();
+        assert!(execution("paused").is_err());
+        // A task run must have the columns of its state.
+        for (state, request, reason) in [
+            ("pending", Some("r"), None),
+            ("running", None, None),
+            ("succeeded", None, None),
+            ("failed", None, None),
+            ("skipped", None, None),
+            ("cancelled", Some("r"), Some("why")),
+            ("other", None, None),
+        ] {
+            assert!(
+                connection
+                    .execute(
+                        "INSERT INTO task_runs (id, execution, task, position, attempt, state, request, reason, updated_at)
+                         VALUES ('run', 3, 't', 0, 1, ?1, ?2, ?3, 't')",
+                        rusqlite::params![state, request, reason],
+                    )
+                    .is_err(),
+                "{state} {request:?} {reason:?}"
+            );
+        }
+        for (id, state, request, reason) in [
+            ("a", "failed", None, Some("why")),
+            ("b", "failed", Some("r"), Some("why")),
+            ("c", "running", Some("r"), None),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO task_runs (id, execution, task, position, attempt, state, request, reason, updated_at)
+                     VALUES (?1, 3, ?1, 0, 1, ?2, ?3, ?4, 't')",
+                    rusqlite::params![id, state, request, reason],
+                )
+                .unwrap();
+        }
     }
 
     #[test]

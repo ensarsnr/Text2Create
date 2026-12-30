@@ -30,12 +30,14 @@
 //!
 //! Outside the Project IR, the database also keeps the user's approvals of
 //! tool runs and the audit log of the execution broker (the `runs` module,
-//! ADR-0034).
+//! ADR-0034), and the executions of plans with their task runs (the
+//! `execution` module, ADR-0035).
 
 #![forbid(unsafe_code)]
 
 mod artifacts;
 mod content;
+mod execution;
 mod rebuild;
 mod rollback;
 mod runs;
@@ -46,6 +48,10 @@ pub use artifacts::{
     STAGING_DIRECTORY, WriteMode, confine_path,
 };
 pub use content::MAX_RETAINED_CONTENT;
+pub use execution::{
+    Execution, ExecutionError, ExecutionId, ExecutionState, INTERRUPTED, TaskRun, TaskState,
+    Transition,
+};
 pub use rebuild::{RebuildError, RebuiltState};
 pub use rollback::{
     FileAction, FilePlan, FoundFile, InterruptedFile, InterruptedRollback, IrreversibleActions,
@@ -159,6 +165,9 @@ pub enum StoreError {
     /// A run approval was not recorded (ADR-0034).
     #[error(transparent)]
     Approval(#[from] ApprovalError),
+    /// An execution or a task run did not change (ADR-0035).
+    #[error(transparent)]
+    Execution(#[from] ExecutionError),
     #[error("database error: {0}")]
     Sqlite(#[source] rusqlite::Error),
     #[error("file system error: {0}")]
