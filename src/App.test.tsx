@@ -1317,9 +1317,9 @@ describe("running an approved plan", () => {
     await openFanController();
     goTo("Plan");
     fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Stop the program" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop the running task" }));
     expect(await screen.findByText("You stopped the program.")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Stop the program" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop the running task" })).toBeNull();
     expect(calls.filter((c) => c.cmd === "stop_running_task")).toHaveLength(1);
   });
 });

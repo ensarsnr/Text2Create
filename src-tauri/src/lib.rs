@@ -2,6 +2,7 @@
 
 mod ai_requests;
 mod ai_settings;
+mod app_steps;
 mod execution;
 mod projects;
 mod secrets;

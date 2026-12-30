@@ -12,12 +12,12 @@ use text2create_ir::KeptTarget;
 use text2create_ir::change::{ChangeSet, Operation, PlanDecision, Ref, RequirementDecision};
 use text2create_ir::domain::DomainRegistry;
 use text2create_ir::ids::{PlanId, ProjectId, RequirementId};
-use text2create_ir::model::{Activity, ProjectDocument, ProvenanceRecord};
-use text2create_ir::scalar::{Digest, Text};
+use text2create_ir::model::{Activity, InputRef, Ownership, ProjectDocument, ProvenanceRecord};
+use text2create_ir::scalar::{Digest, Kind, ProjectPath, Text};
 use text2create_ir::source::{Clock, Source, SystemClock, UuidV7Generator};
 use text2create_store::{
-    ArtifactStatus, FileAction, FoundFile, OpenProject, ProjectStore, RebuildError, RollbackPlan,
-    StoreError,
+    ArtifactStatus, ArtifactWrite, FileAction, FoundFile, OpenProject, ProjectStore, RebuildError,
+    RollbackPlan, StoreError, WriteMode,
 };
 
 /// Directory under the application data directory that holds the projects.
@@ -535,6 +535,73 @@ impl ProjectService {
             .apply(source, changes, &mut self.clock, &mut self.ids)
             .map_err(|e| e.to_string())?;
         view(project)
+    }
+
+    /// Writes `bytes` as the content of the artifact of kind `kind` at
+    /// `path` of the project `id`, which must still be open and changeable,
+    /// with `source` as its producer and `inputs` as what it was derived
+    /// from. The artifact is added first if the project has none at `path`;
+    /// recorded content is replaced. Used by steps of the application,
+    /// whose content comes from validated model output.
+    pub(crate) fn write_generated_file(
+        &mut self,
+        id: &str,
+        source: &Source,
+        kind: Kind,
+        path: &ProjectPath,
+        bytes: &[u8],
+        inputs: Vec<InputRef>,
+    ) -> Result<(), String> {
+        self.check_changeable(id)?;
+        self.pending = None;
+        let project = self.current.as_mut().ok_or("No project is open.")?;
+        let find = |project: &OpenProject| {
+            project
+                .project()
+                .document()
+                .artifacts
+                .iter()
+                .find(|a| &a.path == path)
+                .cloned()
+        };
+        let artifact = match find(project) {
+            Some(artifact) => artifact,
+            None => {
+                let changes = ChangeSet {
+                    inputs: inputs.clone(),
+                    operations: vec![Operation::AddArtifact {
+                        temp: None,
+                        kind,
+                        path: path.clone(),
+                        ownership: Ownership::Generated,
+                    }],
+                };
+                project
+                    .apply(source, &changes, &mut self.clock, &mut self.ids)
+                    .map_err(|e| e.to_string())?;
+                find(project).ok_or("The file was not added to the project.")?
+            }
+        };
+        let mode = match &artifact.content {
+            Some(content) => WriteMode::Replace {
+                expected: content.digest.clone(),
+            },
+            None => WriteMode::Create,
+        };
+        project
+            .write_artifact(
+                source,
+                ArtifactWrite {
+                    artifact: artifact.id,
+                    bytes,
+                    mode,
+                    inputs,
+                },
+                &mut self.clock,
+                &mut self.ids,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// The open project, if it is `id`.
