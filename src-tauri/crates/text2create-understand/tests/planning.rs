@@ -141,7 +141,22 @@ fn the_request_lists_confirmed_requirements_and_the_available_actions() {
         context["requirements"][0]["title"],
         "Switch the fan by temperature"
     );
-    let action = &context["actions"][0];
+    // Every built-in action is listed, sorted by identifier.
+    let ids: Vec<&str> = context["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "cad3d.generate_scad",
+            "cad3d.openscad.render",
+            "embedded.generate_firmware"
+        ]
+    );
+    let action = &context["actions"][2];
     assert_eq!(action["id"], "embedded.generate_firmware");
     assert_eq!(action["performer"], "application");
     assert_eq!(action["uses_ai_model"], true);
@@ -152,8 +167,11 @@ fn the_request_lists_confirmed_requirements_and_the_available_actions() {
     assert!(output.require_schema);
     assert_eq!(
         output.schema["properties"]["tasks"]["items"]["properties"]["action"]["enum"],
-        json!(["embedded.generate_firmware"])
+        json!(ids)
     );
+    let render = &context["actions"][1];
+    assert_eq!(render["performer"], "program");
+    assert_eq!(render["uses_ai_model"], false);
     assert!(prompt.digest().as_str().starts_with("sha256:"));
 }
 
