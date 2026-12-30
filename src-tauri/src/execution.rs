@@ -254,7 +254,7 @@ pub enum RunOutcome {
 }
 
 /// A task of the execution ended.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExecutionEvent {
     TaskEnded {
@@ -263,7 +263,68 @@ pub enum ExecutionEvent {
         state: String,
         reason: Option<String>,
         output: Option<OutputView>,
+        /// The check of the 3D mesh the task rendered, if it rendered one.
+        mesh: Option<MeshView>,
     },
+}
+
+/// The check of an STL mesh that a task rendered (#102): its size and
+/// whether its surface is closed. It does not say whether the part meets
+/// the requirements.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct MeshView {
+    /// The project file, such as `models/box.stl`.
+    pub path: String,
+    /// The size along X, Y, and Z, in millimetres, if it was measured.
+    pub size_mm: Option<[f64; 3]>,
+    pub triangles: usize,
+    /// Edges that are not shared by exactly two triangles; zero when the
+    /// mesh is closed.
+    pub open_edges: usize,
+    /// Why the mesh could not be checked.
+    pub problem: Option<String>,
+}
+
+/// The check of the mesh that the succeeded task `task` rendered, if it is
+/// a render of `cad3d.openscad.render` and the project records the mesh.
+fn rendered_mesh(project: &OpenProject, task: TaskId) -> Option<MeshView> {
+    let document = project.project().document();
+    let task = document
+        .plans
+        .iter()
+        .flat_map(|p| &p.tasks)
+        .find(|t| t.id == task)?;
+    if task.action.as_str() != "cad3d.openscad.render" {
+        return None;
+    }
+    let params = task.params.to_value();
+    let path = text2create_tools::builtin::mesh_path(params.get("model")?.as_str()?);
+    let artifact = document
+        .artifacts
+        .iter()
+        .find(|a| a.path.as_str() == path)?;
+    let checked = project
+        .read_artifact(artifact.id)
+        .map_err(|e| e.to_string())
+        .and_then(|file| {
+            text2create_domains::cad3d::stl::check(&file.bytes).map_err(|e| e.to_string())
+        });
+    Some(match checked {
+        Ok(check) => MeshView {
+            path,
+            size_mm: Some(check.size()),
+            triangles: check.triangles,
+            open_edges: check.open_edges,
+            problem: None,
+        },
+        Err(problem) => MeshView {
+            path,
+            size_mm: None,
+            triangles: 0,
+            open_edges: 0,
+            problem: Some(problem),
+        },
+    })
 }
 
 /// What a program wrote, decoded as UTF-8 with replacement characters.
@@ -297,6 +358,7 @@ fn ended(task: TaskId, state: &TaskState, output: Option<&ProgramOutput>) -> Exe
         state: state.name().to_owned(),
         reason,
         output: output.map(output_view),
+        mesh: None,
     }
 }
 
@@ -452,7 +514,14 @@ impl ProjectService {
                 task,
                 state,
                 output,
-            } => Next::Ended(ended(task, &state, output.as_ref())),
+            } => {
+                let mut event = ended(task, &state, output.as_ref());
+                if matches!(state, TaskState::Succeeded { .. }) {
+                    let ExecutionEvent::TaskEnded { mesh, .. } = &mut event;
+                    *mesh = rendered_mesh(project, task);
+                }
+                Next::Ended(event)
+            }
             Step::ApplicationStep { task, request } => {
                 let run = project
                     .execution(execution)

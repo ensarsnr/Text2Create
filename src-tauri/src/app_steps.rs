@@ -324,9 +324,16 @@ mod tests {
         .to_string()
     }
 
-    /// Writes `solid` to the file after `-o`, and fails without it.
-    const OPENSCAD: &str = "#!/bin/sh\n[ \"$1\" = \"-o\" ] || exit 2\n\
-                            printf 'solid box\\nendsolid box\\n' > \"$2\"\n";
+    /// Writes a closed tetrahedron of 80 x 60 x 40 mm to the file after
+    /// `-o`, and fails without it. The broker's `PATH` holds only the search
+    /// directories, so the script uses shell built-ins only.
+    const OPENSCAD: &str = "#!/bin/sh\n[ \"$1\" = \"-o\" ] || exit 2\nexec > \"$2\"\n\
+        echo 'solid box'\n\
+        echo 'facet normal 0 0 0 outer loop vertex 0 0 0 vertex 0 60 0 vertex 80 0 0 endloop endfacet'\n\
+        echo 'facet normal 0 0 0 outer loop vertex 0 0 0 vertex 80 0 0 vertex 0 0 40 endloop endfacet'\n\
+        echo 'facet normal 0 0 0 outer loop vertex 0 0 0 vertex 0 0 40 vertex 0 60 0 endloop endfacet'\n\
+        echo 'facet normal 0 0 0 outer loop vertex 80 0 0 vertex 0 60 0 vertex 0 0 40 endloop endfacet'\n\
+        echo 'endsolid box'\n";
 
     fn ended(events: &[ExecutionEvent]) -> Vec<(String, Option<String>)> {
         events
@@ -352,10 +359,25 @@ mod tests {
             fs::read_to_string(setup.files.join("models/box.scad")).unwrap(),
             SOURCE
         );
-        assert_eq!(
-            fs::read_to_string(setup.files.join("models/box.stl")).unwrap(),
-            "solid box\nendsolid box\n"
+        assert!(
+            fs::read_to_string(setup.files.join("models/box.stl"))
+                .unwrap()
+                .starts_with("solid box\n")
         );
+        // The rendered mesh is measured and closed.
+        let ExecutionEvent::TaskEnded { mesh, .. } = &events[1];
+        assert_eq!(
+            mesh.as_ref().unwrap(),
+            &crate::execution::MeshView {
+                path: "models/box.stl".to_owned(),
+                size_mm: Some([80.0, 60.0, 40.0]),
+                triangles: 4,
+                open_edges: 0,
+                problem: None,
+            }
+        );
+        let ExecutionEvent::TaskEnded { mesh, .. } = &events[0];
+        assert!(mesh.is_none(), "writing the source checks no mesh");
 
         // The source is an artifact that names the model and the task run.
         let projects = setup.projects.lock().unwrap();

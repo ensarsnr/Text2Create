@@ -7,6 +7,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import type { Channel, InvokeArgs } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "./App";
+import { MeshSummary } from "./ExecutionPanel";
 import type {
   Artifact,
   ArtifactCheck,
@@ -1132,6 +1133,21 @@ describe("running an approved plan", () => {
           state: "succeeded",
           reason: null,
           output: { exit_code: 0, stdout: "Sketch uses 1024 bytes.", stderr: "", truncated: false },
+          mesh: null,
+        });
+        send(args, {
+          type: "task_ended",
+          task: TASK_2,
+          state: "succeeded",
+          reason: null,
+          output: null,
+          mesh: {
+            path: "models/box.stl",
+            size_mm: [80, 60, 40.5],
+            triangles: 1204,
+            open_edges: 0,
+            problem: null,
+          },
         });
         return { outcome: "finished", execution: done };
       },
@@ -1149,6 +1165,11 @@ describe("running an approved plan", () => {
     expect(within(panel).getAllByText("Done")).toHaveLength(2);
     expect(within(panel).getByText(/Output of Write the sketch \(exit code 0\)/)).toBeTruthy();
     expect(within(panel).getByText("Sketch uses 1024 bytes.")).toBeTruthy();
+    // The rendered mesh is measured for the user to compare.
+    expect(
+      within(panel).getByText(/is 80 × 60 × 40.5 mm, with 1,204 triangles\. Its surface is closed\./),
+    ).toBeTruthy();
+    expect(within(panel).getByText("models/box.stl")).toBeTruthy();
     expect(calls.find((c) => c.cmd === "start_execution")?.args).toEqual({
       project: PROJECT_ID,
       plan: PLAN_ID,
@@ -1321,5 +1342,25 @@ describe("running an approved plan", () => {
     expect(await screen.findByText("You stopped the program.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Stop the running task" })).toBeNull();
     expect(calls.filter((c) => c.cmd === "stop_running_task")).toHaveLength(1);
+  });
+});
+
+describe("mesh check", () => {
+  it("warns about an open surface and a mesh that could not be checked", () => {
+    const { unmount } = render(
+      <MeshSummary
+        mesh={{ path: "models/box.stl", size_mm: [10, 10, 10], triangles: 11, open_edges: 3, problem: null }}
+      />,
+    );
+    expect(
+      screen.getByText(/Its surface is not closed \(3 open edges\), so a slicer may not print it correctly\./),
+    ).toBeTruthy();
+    unmount();
+    render(
+      <MeshSummary
+        mesh={{ path: "models/box.stl", size_mm: null, triangles: 0, open_edges: 0, problem: "the mesh has no triangles" }}
+      />,
+    );
+    expect(screen.getByText(/could not be checked: the mesh has no triangles\./)).toBeTruthy();
   });
 });

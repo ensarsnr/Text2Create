@@ -283,7 +283,7 @@ fn validate(answer: &str) -> Result<ScadInterpretation, AnswerError> {
         if !is_identifier(&parameter.name) {
             return refuse(format!(
                 "parameter {which}: the name must be 1 to 32 letters, digits, or `_`, \
-                 not starting with a digit"
+                 not starting with a digit, after an optional `$`"
             ));
         }
         if !names.insert(parameter.name.clone()) {
@@ -303,11 +303,14 @@ fn validate(answer: &str) -> Result<ScadInterpretation, AnswerError> {
     Ok(ScadInterpretation::Model(ScadModel { source, parameters }))
 }
 
-/// `[A-Za-z_][A-Za-z0-9_]*`, at most 32 bytes.
+/// `[A-Za-z_][A-Za-z0-9_]*`, at most 32 bytes, or an OpenSCAD special
+/// variable such as `$fn`: the same after a `$`.
 fn is_identifier(name: &str) -> bool {
+    let rest = name.strip_prefix('$').unwrap_or(name);
     (1..=32).contains(&name.len())
-        && !name.as_bytes()[0].is_ascii_digit()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !rest.is_empty()
+        && !rest.as_bytes()[0].is_ascii_digit()
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The names assigned at the start of a line, such as `width` in
@@ -422,6 +425,18 @@ mod tests {
             let error = validate(&answer(BOX, parameters)).unwrap_err();
             assert!(error.0.contains(expected), "{}", error.0);
         }
+        // Special variables such as `$fn` are parameters too.
+        let source = format!("{BOX}$fn = 48;\n");
+        assert!(
+            validate(&answer(
+                &source,
+                serde_json::json!([{ "name": "$fn", "value": "48", "description": "Facets of round shapes" }]),
+            ))
+            .is_ok()
+        );
+        assert!(!is_identifier("$"));
+        assert!(!is_identifier("$$fn"));
+        assert!(!is_identifier("$1"));
         // A comparison is not an assignment.
         assert_eq!(
             assigned_names("width == 3;\n  height=2;")

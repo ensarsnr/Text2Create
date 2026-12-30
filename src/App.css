@@ -1630,6 +1630,20 @@ select:focus-visible {
   border-left-color: var(--faint);
 }
 
+.mesh-checks {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.mesh-checks .message p {
+  margin: 0;
+}
+
+.mesh-checks .message p + p {
+  margin-top: 0.35rem;
+}
+
 .outputs details {
   margin-top: 0.5rem;
 }

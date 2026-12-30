@@ -22,6 +22,7 @@ import {
   type Execution,
   type ExecutionEvent,
   type ExecutionRun,
+  type MeshCheck,
   type Plan,
   type RunApproval,
   type TaskRun,
@@ -287,6 +288,14 @@ export function ExecutionPanel({
         </div>
       )}
 
+      {events.some((e) => e.mesh) && (
+        <div className="mesh-checks">
+          {events.map((event, index) =>
+            event.mesh ? <MeshSummary key={index} mesh={event.mesh} /> : null,
+          )}
+        </div>
+      )}
+
       {events.some((e) => e.output) && (
         <div className="outputs">
           {events.map((event, index) =>
@@ -446,6 +455,35 @@ function Row({
     <div className="approval-row">
       <dt>{term}</dt>
       <dd className={mono ? "mono" : undefined}>{children}</dd>
+    </div>
+  );
+}
+
+/** The size of a rendered mesh and whether it is closed, for the user to compare with the requirements. */
+export function MeshSummary({ mesh }: { mesh: MeshCheck }) {
+  const millimetres = (value: number) =>
+    value.toLocaleString("en", { maximumFractionDigits: 2 });
+  if (mesh.problem !== null || mesh.size_mm === null) {
+    return (
+      <p className="message error" role="status">
+        The 3D model <code>{mesh.path}</code> could not be checked: {mesh.problem}.
+      </p>
+    );
+  }
+  const [x, y, z] = mesh.size_mm;
+  return (
+    <div className={`message ${mesh.open_edges === 0 ? "success" : "error"}`} role="status">
+      <p>
+        The 3D model <code>{mesh.path}</code> is {millimetres(x)} × {millimetres(y)} ×{" "}
+        {millimetres(z)} mm, with {mesh.triangles.toLocaleString("en")} triangles.{" "}
+        {mesh.open_edges === 0
+          ? "Its surface is closed."
+          : `Its surface is not closed (${mesh.open_edges.toLocaleString("en")} open edges), so a slicer may not print it correctly.`}
+      </p>
+      <p className="muted small">
+        Compare the size with the requirements before you print it. The file is in the project's{" "}
+        <code>files/models</code> folder; open it in a slicer or a 3D viewer.
+      </p>
     </div>
   );
 }

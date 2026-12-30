@@ -8,9 +8,11 @@
 //!
 //! The domain has no entity kinds yet: a part's dimensions are requirements
 //! of the project, and its geometry is the source. [`scad`] checks that
-//! generated source reads no other file before it is written.
+//! generated source reads no other file before it is written, and [`stl`]
+//! measures the rendered mesh.
 
 pub mod scad;
+pub mod stl;
 
 use text2create_ir::domain::DomainCodec;
 
