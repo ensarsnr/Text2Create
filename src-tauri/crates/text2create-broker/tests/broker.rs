@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use text2create_broker::{
-    Action, Approval, ApprovalDecision, ApprovalNeed, AuditEvent, Broker, BrokerError, ENVIRONMENT,
-    MAX_OUTPUT_BYTES, Programs, ProgramsError,
+    Action, Approval, ApprovalDecision, ApprovalNeed, Audit, AuditEvent, Broker, BrokerError,
+    ENVIRONMENT, MAX_OUTPUT_BYTES, Programs, ProgramsError, ProjectAudit,
 };
+use text2create_ir::change::ChangeSet;
+use text2create_ir::domain::{DomainCodec, DomainRegistry};
 use text2create_ir::model::Plan;
-use text2create_ir::scalar::{Kind, ProjectPath};
+use text2create_ir::scalar::{Kind, ProjectPath, Timestamp};
+use text2create_ir::source::{Clock, IdGenerator, Source};
+use text2create_store::{FILES_DIRECTORY, ProjectStore, StoreError};
 use text2create_tools::fake::FakeTool;
 use text2create_tools::{
     AppRun, Arg, Hardware, Impact, Invocation, ParamKind, ParamSpec, PathScope, Performer,
@@ -586,4 +590,216 @@ fn large_output_is_truncated_and_marked() {
     assert!(output.stdout_truncated);
     assert_eq!(output.stderr, b"err\n");
     assert!(!output.stderr_truncated);
+}
+
+/// An audit that fails to record events of one kind.
+struct FailingAudit {
+    events: Vec<AuditEvent>,
+    fail: fn(&AuditEvent) -> bool,
+}
+
+impl Audit for FailingAudit {
+    fn record(&mut self, event: AuditEvent) -> Result<(), StoreError> {
+        if (self.fail)(&event) {
+            return Err(StoreError::Conflict);
+        }
+        self.events.push(event);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_program_whose_start_cannot_be_recorded_does_not_run() {
+    let setup = setup("unrecorded");
+    // The program leaves a mark in its working directory.
+    write_program(&setup.bin, PROGRAM, "#!/bin/sh\necho ran > ran\n");
+    let broker = setup.broker();
+    let plan = plan(approved(), &[("test.compile", "firmware/fan/fan.ino")]);
+    let mut audit = FailingAudit {
+        events: Vec::new(),
+        fail: |e| matches!(e, AuditEvent::Started { .. }),
+    };
+    let request = broker
+        .prepare(&plan, first_task(&plan), &mut audit)
+        .unwrap();
+    assert!(matches!(
+        broker.run(&request, None, &mut audit),
+        Err(BrokerError::Audit(StoreError::Conflict))
+    ));
+    assert!(!setup.project.join("files/ran").exists());
+    assert!(audit.events.is_empty());
+
+    // A refusal that cannot be recorded is reported as such.
+    let mut audit = FailingAudit {
+        events: Vec::new(),
+        fail: |e| matches!(e, AuditEvent::Refused { .. }),
+    };
+    let draft = self::plan(json!({"state": "draft"}), &[("test.compile", "x")]);
+    assert!(matches!(
+        broker.prepare(&draft, first_task(&draft), &mut audit),
+        Err(BrokerError::Audit(_))
+    ));
+}
+
+struct TestClock(u32);
+
+impl Clock for TestClock {
+    fn now(&mut self) -> Timestamp {
+        self.0 += 1;
+        Timestamp::try_from(format!("2026-12-30T11:00:{:02}.000Z", self.0)).unwrap()
+    }
+}
+
+struct TestIds(u128);
+
+impl IdGenerator for TestIds {
+    fn next_uuid(&mut self) -> uuid::Uuid {
+        self.0 += 1;
+        uuid::Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0000 + self.0)
+    }
+}
+
+/// The domain of the test tools' action kinds.
+struct TestDomain;
+
+impl DomainCodec for TestDomain {
+    fn id(&self) -> &'static str {
+        "test"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn action_kinds(&self) -> &'static [&'static str] {
+        &["compile", "download"]
+    }
+}
+
+#[test]
+fn a_stored_approval_lets_one_consequential_run_through_and_the_log_records_it() {
+    let setup = setup("stored");
+    let registry = DomainRegistry::new().register(TestDomain).unwrap();
+    let store = ProjectStore::new(setup.root.0.join("projects"), std::sync::Arc::new(registry));
+    let (mut clock, mut ids) = (TestClock(0), TestIds(0));
+    let mut project = store
+        .create(
+            &Source::user_edit(),
+            "Fan".to_owned().try_into().unwrap(),
+            None,
+            &mut clock,
+            &mut ids,
+        )
+        .unwrap();
+    let apply = |project: &mut text2create_store::OpenProject,
+                 clock: &mut TestClock,
+                 ids: &mut TestIds,
+                 json: String| {
+        let changes = ChangeSet::from_json(json.as_bytes()).unwrap();
+        project
+            .apply(&Source::user_edit(), &changes, clock, ids)
+            .unwrap();
+    };
+    apply(
+        &mut project,
+        &mut clock,
+        &mut ids,
+        r#"{"inputs": [], "operations": [{"op": "declare_domain", "domain": "test"},
+        {"op": "add_plan", "goal": "Download", "tasks": [{"title": "Download",
+         "action": "test.download", "params": {"sketch": "firmware/fan/fan.ino"},
+         "depends_on": [], "inputs": [], "expected_outputs": [], "addresses": []}]}]}"#
+            .to_owned(),
+    );
+    let plan_id = project.project().document().plans[0].id;
+    apply(
+        &mut project,
+        &mut clock,
+        &mut ids,
+        format!(
+            r#"{{"inputs": [], "operations": [{{"op": "decide_plan", "plan": {{"id": "{plan_id}"}}, "decision": "approve"}}]}}"#
+        ),
+    );
+    let directory = project.directory().to_owned();
+    let files = directory.join(FILES_DIRECTORY).join("firmware/fan");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("fan.ino"), "void setup() {}").unwrap();
+    let broker = Broker::new(
+        &setup.registry,
+        Programs::new(vec![setup.bin.clone()]).unwrap(),
+        &directory,
+    );
+
+    let plan = project.project().document().plans[0].clone();
+    let task = first_task(&plan);
+    let request = {
+        let mut audit = ProjectAudit {
+            project: &project,
+            clock: &mut clock,
+        };
+        broker.prepare(&plan, task, &mut audit).unwrap()
+    };
+    assert_eq!(request.approval, ApprovalNeed::Required);
+
+    // The user approves what they saw; the record names the exact request.
+    let record = request.approval_record(ApprovalDecision::Approved, clock.now());
+    assert_eq!(record.request, request.digest());
+    project.record_approval(&record).unwrap();
+
+    let taken = project
+        .take_approval(&request.digest(), &clock.now())
+        .unwrap()
+        .expect("the approval");
+    let approval = Approval::from(&taken);
+    {
+        let mut audit = ProjectAudit {
+            project: &project,
+            clock: &mut clock,
+        };
+        assert!(
+            broker
+                .run(&request, Some(&approval), &mut audit)
+                .unwrap()
+                .succeeded()
+        );
+    }
+    // The approval was used; the next run needs a new decision.
+    assert_eq!(
+        project
+            .take_approval(&request.digest(), &clock.now())
+            .unwrap(),
+        None
+    );
+    {
+        let mut audit = ProjectAudit {
+            project: &project,
+            clock: &mut clock,
+        };
+        assert!(matches!(
+            broker.run(&request, None, &mut audit),
+            Err(BrokerError::ApprovalRequired)
+        ));
+    }
+
+    let id = project.id();
+    project.close().unwrap();
+    let project = store.open(id).unwrap();
+    let log: Vec<AuditEvent> = project
+        .audit_log()
+        .unwrap()
+        .into_iter()
+        .map(|e| e.event)
+        .collect();
+    let digest = request.digest();
+    assert!(matches!(
+        log.as_slice(),
+        [
+            AuditEvent::Approved { request: a, .. },
+            AuditEvent::Started { request: b, .. },
+            AuditEvent::Finished { request: c, exit_code: Some(0), .. },
+            AuditEvent::Refused { reason, .. },
+        ] if [a, b, c].iter().all(|d| **d == digest) && reason.contains("approval")
+    ));
+    assert!(log.iter().all(|e| e.plan() == plan_id && e.task() == task));
+    assert_eq!(
+        project.approvals().unwrap()[0].record.description,
+        request.description()
+    );
 }

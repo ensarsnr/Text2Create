@@ -27,6 +27,10 @@
 //! rollback plan the user approved with [`Project::restore`] and saves it in
 //! the same way. This crate adds no other way to change a project, and it has
 //! no Tauri dependency.
+//!
+//! Outside the Project IR, the database also keeps the user's approvals of
+//! tool runs and the audit log of the execution broker (the `runs` module,
+//! ADR-0034).
 
 #![forbid(unsafe_code)]
 
@@ -34,6 +38,7 @@ mod artifacts;
 mod content;
 mod rebuild;
 mod rollback;
+mod runs;
 mod schema;
 
 pub use artifacts::{
@@ -45,6 +50,9 @@ pub use rebuild::{RebuildError, RebuiltState};
 pub use rollback::{
     FileAction, FilePlan, FoundFile, InterruptedFile, InterruptedRollback, IrreversibleActions,
     RollbackBlocker, RollbackPlan,
+};
+pub use runs::{
+    ApprovalDecision, ApprovalError, ApprovalRecord, AuditEntry, AuditEvent, StoredApproval,
 };
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
@@ -148,6 +156,9 @@ pub enum StoreError {
     /// The Project IR refused the restore. Nothing was changed.
     #[error("the rollback was refused: {0}")]
     Restore(#[source] RestoreError),
+    /// A run approval was not recorded (ADR-0034).
+    #[error(transparent)]
+    Approval(#[from] ApprovalError),
     #[error("database error: {0}")]
     Sqlite(#[source] rusqlite::Error),
     #[error("file system error: {0}")]
