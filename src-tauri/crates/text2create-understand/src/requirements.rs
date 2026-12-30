@@ -27,10 +27,10 @@ use text2create_ir::scalar::{Digest, Text};
 use text2create_ir::source::Source;
 
 /// The version of the prompt and schema. Changing either changes it.
-pub const PROMPT_VERSION: &str = "requirements-v2";
+pub const PROMPT_VERSION: &str = "requirements-v3";
 
 /// The instructions to the model, kept in the repository for review.
-pub const SYSTEM_PROMPT: &str = include_str!("../prompts/requirements-v2.md");
+pub const SYSTEM_PROMPT: &str = include_str!("../prompts/requirements-v3.md");
 
 /// The name of the structured output.
 const OUTPUT_NAME: &str = "project_requirements";
@@ -60,6 +60,8 @@ pub enum Domain {
     Electronics,
     Embedded,
     Robotics,
+    /// 3D parts modeled in OpenSCAD (ADR-0036).
+    Cad3d,
 }
 
 impl Domain {
@@ -69,6 +71,7 @@ impl Domain {
             Self::Electronics => "electronics",
             Self::Embedded => "embedded",
             Self::Robotics => "robotics",
+            Self::Cad3d => "cad3d",
         }
     }
 }
@@ -445,7 +448,7 @@ pub fn schema() -> serde_json::Value {
             "supported": { "type": "boolean" },
             "domains": {
                 "type": "array",
-                "items": { "type": "string", "enum": ["electronics", "embedded", "robotics"] }
+                "items": { "type": "string", "enum": ["electronics", "embedded", "robotics", "cad3d"] }
             },
             "unsupported_reason": nullable_string,
             "requirements": {

@@ -182,10 +182,22 @@ Plan generation ([ADR-0033](DECISIONS.md#adr-0033-plan-generation)) is tested wi
 
 1. Choose a model in **AI settings**, open a project, and describe it in **Describe** so that it has requirements.
 2. In **Requirements**, confirm at least one requirement and reject another.
-3. In **Plan**, select **Generate a plan**. The request sends only the confirmed requirements. The result is either a draft plan whose tasks use only `embedded.generate_firmware`, with limitations for work that no action performs yet, or a message that no plan can be made. A refused answer says that nothing was changed.
+3. In **Plan**, select **Generate a plan**. The request sends only the confirmed requirements. The result is either a draft plan whose tasks use only the built-in actions (`embedded.generate_firmware`, `cad3d.generate_scad`, `cad3d.openscad.render`), with limitations for work that no action performs yet, or a message that no plan can be made. A refused answer says that nothing was changed.
 4. Select **Approve plan**, then **Keep as draft**: nothing changes. Approve it: the plan is approved and cannot be approved again. Archive a plan: it moves to the end of the list.
 5. Try to reject a requirement that an approved plan addresses: the decision is refused with the reason.
-6. Record the model, the prompt version (`planning-v1`), and the results in the pull request.
+6. Record the model, the prompt version (`planning-v2`), and the results in the pull request.
+
+## Testing Text to 3D with OpenSCAD
+
+Writing a 3D model ([ADR-0036](DECISIONS.md#adr-0036-3d-models-with-openscad)) is tested in Rust with hand-written model answers and a shell script in place of OpenSCAD. After changes to the `cad3d` tools, the `scad-v1` prompt, or the generation step, test it with a real model and a real OpenSCAD:
+
+1. Install OpenSCAD from [openscad.org](https://openscad.org/downloads.html) into `/Applications` (or `~/Applications`), so that `/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD` exists. Text2Create does not search anywhere else yet (#33).
+2. Choose a model in **AI settings**, for example Gemma on Ollama, on this Mac or on another computer of your Tailscale network (see [Testing the Ollama Adapter](#testing-the-ollama-adapter)). The model must support schema-constrained output.
+3. Create a project and describe a simple part, such as "A box with a lid, 80 x 60 x 40 mm outside, walls 2 mm thick." The composer lists `3D parts` among the domains, and the requirements state the dimensions.
+4. Confirm the requirements, generate a plan, and check that it has a task that writes `models/<name>.scad` and a task that renders the same file, which depends on it. Approve the plan.
+5. Select **Run plan**. The first task waits for the model; **Stop the running task** stops it, and retrying asks the model again. When it succeeds, `files/models/<name>.scad` in the project directory holds the source, and the history shows the file with the model as its author. The render then runs OpenSCAD and writes `files/models/<name>.stl`.
+6. Open the STL in a slicer or in Preview, and check its size against the requirements. A render that fails shows OpenSCAD's error output with the task.
+7. Record the model, the prompt version (`scad-v1`), the OpenSCAD version, the description, and the result (the size of the part, and whether it rendered at the first attempt) in the pull request.
 
 ## Testing the Project Composer
 

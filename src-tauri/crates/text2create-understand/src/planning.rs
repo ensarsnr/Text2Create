@@ -38,10 +38,10 @@ use text2create_tools::{Impact, Performer, PrepareError, Registry, json_schema};
 use crate::requirements::{AnswerError, digest, model_source, refuse, text};
 
 /// The version of the prompt and schema. Changing either changes it.
-pub const PROMPT_VERSION: &str = "planning-v1";
+pub const PROMPT_VERSION: &str = "planning-v2";
 
 /// The instructions to the model, kept in the repository for review.
-pub const SYSTEM_PROMPT: &str = include_str!("../prompts/planning-v1.md");
+pub const SYSTEM_PROMPT: &str = include_str!("../prompts/planning-v2.md");
 
 /// The name of the structured output.
 const OUTPUT_NAME: &str = "project_plan";

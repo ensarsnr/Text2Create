@@ -45,10 +45,10 @@ use crate::requirements::{
 };
 
 /// The version of the prompt and schema. Changing either changes it.
-pub const PROMPT_VERSION: &str = "clarification-v1";
+pub const PROMPT_VERSION: &str = "clarification-v2";
 
 /// The instructions to the model, kept in the repository for review.
-pub const SYSTEM_PROMPT: &str = include_str!("../prompts/clarification-v1.md");
+pub const SYSTEM_PROMPT: &str = include_str!("../prompts/clarification-v2.md");
 
 /// The name of the structured output.
 const OUTPUT_NAME: &str = "clarification_round";

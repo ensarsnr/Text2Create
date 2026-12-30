@@ -26,6 +26,7 @@ const DOMAIN: Record<string, string> = {
   electronics: "Electronics",
   embedded: "Embedded systems",
   robotics: "Robotics",
+  cad3d: "3D parts",
 };
 
 type Turn =
