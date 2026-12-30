@@ -1,6 +1,7 @@
 //! What a tool declares about itself: who performs it, its parameters,
 //! outputs, permissions, and impact.
 
+use std::time::Duration;
 use text2create_ir::scalar::{Kind, ProjectPath};
 
 use crate::params::{ParamKind, ParamSpec};
@@ -32,7 +33,17 @@ pub struct ToolDescriptor {
     pub permissions: Permissions,
     /// How consequential running the tool is.
     pub impact: Impact,
+    /// How long a run of the program may take before the execution broker
+    /// stops it (#27), between [`MIN_TIME_LIMIT`] and [`MAX_TIME_LIMIT`].
+    /// Steps of the application are bounded by the application.
+    pub time_limit: Duration,
 }
+
+/// The shortest time limit a tool may declare.
+pub const MIN_TIME_LIMIT: Duration = Duration::from_secs(1);
+
+/// The longest time limit a tool may declare: one hour.
+pub const MAX_TIME_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// Who performs a tool's action (ADR-0032).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +203,9 @@ pub(crate) fn problem(descriptor: &ToolDescriptor) -> Option<String> {
     }
     if descriptor.title.trim().is_empty() || descriptor.summary.trim().is_empty() {
         return Some("the title and the summary must not be empty".to_owned());
+    }
+    if !(MIN_TIME_LIMIT..=MAX_TIME_LIMIT).contains(&descriptor.time_limit) {
+        return Some("the time limit must be between 1 second and 1 hour".to_owned());
     }
     let mut names = Vec::new();
     for param in &descriptor.params {

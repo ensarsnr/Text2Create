@@ -34,8 +34,14 @@
 //! issue): the broker checks what a run declares and what it is given, but
 //! a program that ignores its arguments could still read or write other
 //! files or reach the network. Only programs of registered tools from an
-//! approved plan run. Time limits, cancellation, and stored logs are #27;
-//! [`ProgramOutput`] keeps at most [`MAX_OUTPUT_BYTES`] of each output.
+//! approved plan run. [`ProgramOutput`] keeps at most [`MAX_OUTPUT_BYTES`]
+//! of each output. Stored logs are #27.
+//!
+//! **Time limits and stopping** (#27). Each program runs in a process group
+//! of its own. When it runs longer than its tool's time limit, or its run is
+//! cancelled ([`Cancellation`]), the group is asked to stop and is killed
+//! after [`STOP_GRACE`]; processes that it left behind in its group are
+//! killed when it ends.
 //!
 //! Application actions (ADR-0032) are performed by the application, not
 //! here; the broker prepares and checks their requests like any other.
@@ -47,8 +53,8 @@ mod programs;
 mod request;
 
 pub use broker::{
-    Approval, Audit, Broker, BrokerError, ENVIRONMENT, MAX_OUTPUT_BYTES, ProgramOutput,
-    ProjectAudit,
+    Approval, Audit, Broker, BrokerError, Cancellation, ENVIRONMENT, MAX_OUTPUT_BYTES,
+    ProgramOutput, ProjectAudit, STOP_GRACE, Stopped,
 };
 pub use programs::{Program, Programs, ProgramsError};
 pub use request::{Action, ApprovalNeed, ProgramRun, RunRequest};

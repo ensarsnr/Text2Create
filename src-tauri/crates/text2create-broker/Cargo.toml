@@ -12,6 +12,10 @@ rust-version = "1.92"
 # This crate must not depend on Tauri (ADR-0034). CI verifies this.
 # Every dependency is already used by another crate of the workspace.
 [dependencies]
+# Stops a program's process group at its time limit or when its run is
+# cancelled (#27). The version `text2create-store` uses, with the `process`
+# feature.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 serde_json = "1.0.154"
 # SHA-256 digests of programs and of run requests.
 sha2 = { version = "0.11.2", default-features = false }

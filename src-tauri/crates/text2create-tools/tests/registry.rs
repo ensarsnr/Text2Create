@@ -1,14 +1,16 @@
 //! Tests of tool declarations, parameter validation, prepared runs, and plan
 //! checks, with fake tools. Nothing runs a program.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use text2create_ir::model::Plan;
 use text2create_ir::scalar::{Kind, ProjectPath};
 use text2create_tools::fake::FakeTool;
 use text2create_tools::{
-    AppRun, Arg, Hardware, Impact, Invocation, OutputKind, OutputSpec, ParamKind, ParamProblem,
-    ParamSpec, PathScope, Performer, Permissions, PlanProblem, PrepareError, RegistrationError,
-    Registry, Run, ToolDescriptor, ToolError, json_schema,
+    AppRun, Arg, Hardware, Impact, Invocation, MAX_TIME_LIMIT, MIN_TIME_LIMIT, OutputKind,
+    OutputSpec, ParamKind, ParamProblem, ParamSpec, PathScope, Performer, Permissions, PlanProblem,
+    PrepareError, RegistrationError, Registry, Run, ToolDescriptor, ToolError, json_schema,
 };
 
 fn kind(s: &str) -> Kind {
@@ -86,6 +88,7 @@ fn compile_descriptor() -> ToolDescriptor {
             ..Permissions::default()
         },
         impact: Impact::ProjectChange,
+        time_limit: std::time::Duration::from_secs(60),
     }
 }
 
@@ -740,6 +743,7 @@ fn generate_descriptor() -> ToolDescriptor {
             ..Permissions::default()
         },
         impact: Impact::ProjectChange,
+        time_limit: std::time::Duration::from_secs(60),
     }
 }
 
@@ -875,4 +879,42 @@ fn declarations_match_who_performs_the_tool() {
         }),
         "only an application action may use the AI model"
     );
+}
+
+#[test]
+fn time_limits_must_be_between_one_second_and_one_hour() {
+    for (limit, valid) in [
+        (Duration::ZERO, false),
+        (Duration::from_millis(999), false),
+        (MIN_TIME_LIMIT, true),
+        (MAX_TIME_LIMIT, true),
+        (MAX_TIME_LIMIT + Duration::from_secs(1), false),
+    ] {
+        let mut descriptor = compile_descriptor();
+        descriptor.time_limit = limit;
+        let mut registry = Registry::new();
+        let result = registry.register(FakeTool::new(descriptor, compile_run));
+        assert_eq!(result.is_ok(), valid, "{limit:?}: {result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("time limit"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_prepared_run_carries_its_tools_time_limit() {
+    let mut descriptor = compile_descriptor();
+    descriptor.time_limit = Duration::from_secs(90);
+    let mut registry = Registry::new();
+    registry
+        .register(FakeTool::new(descriptor, compile_run))
+        .unwrap();
+    let prepared = registry
+        .prepare(
+            &kind("test.fake.compile"),
+            None,
+            &json!({"sketch": "firmware/fan.ino", "board": "uno"}),
+        )
+        .unwrap();
+    assert_eq!(prepared.time_limit, Duration::from_secs(90));
 }

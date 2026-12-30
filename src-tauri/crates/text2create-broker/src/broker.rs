@@ -1,8 +1,15 @@
 //! The broker: from an approved plan's task to a checked run.
 
 use std::io::{self, Read};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 use text2create_ir::ids::TaskId;
 use text2create_ir::model::{Plan, PlanStatus, TaskDisposition};
@@ -27,6 +34,47 @@ pub const ENVIRONMENT: &[&str] = &["HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR
 /// error. The rest is read and discarded, and the output is marked as
 /// truncated.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// How long a program may take to end after it was asked to stop, before
+/// it and every process it started are killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How often a running program is checked for its end, its time limit, and
+/// cancellation.
+const POLL: Duration = Duration::from_millis(10);
+
+/// A request to stop the program that is running, shared with another
+/// thread (#27). Cancelling before a run starts stops that run as soon as it
+/// starts; [`Cancellation::reset`] clears it.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Why the broker stopped a program before it ended on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// The program ran longer than its tool's time limit.
+    TimedOut(Duration),
+    /// The user stopped it ([`Cancellation`]).
+    Cancelled,
+}
 
 /// The user's decision about a run that needs approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +165,8 @@ pub enum BrokerError {
 pub struct ProgramOutput {
     /// The exit code, or `None` if a signal ended the program.
     pub exit_code: Option<i32>,
+    /// Why the broker stopped the program, if it did.
+    pub stopped: Option<Stopped>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     /// Whether output beyond [`MAX_OUTPUT_BYTES`] was discarded.
@@ -125,9 +175,9 @@ pub struct ProgramOutput {
 }
 
 impl ProgramOutput {
-    /// Whether the program ended with exit code 0.
+    /// Whether the program ended on its own with exit code 0.
     pub fn succeeded(&self) -> bool {
-        self.exit_code == Some(0)
+        self.exit_code == Some(0) && self.stopped.is_none()
     }
 }
 
@@ -137,6 +187,7 @@ pub struct Broker<'a> {
     programs: Programs,
     /// The project directory, which contains `files/`.
     project: PathBuf,
+    cancellation: Option<Cancellation>,
 }
 
 impl<'a> Broker<'a> {
@@ -147,7 +198,14 @@ impl<'a> Broker<'a> {
             registry,
             programs,
             project: project.into(),
+            cancellation: None,
         }
+    }
+
+    /// The broker, with programs stopped when `cancellation` is cancelled.
+    pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
+        self.cancellation = Some(cancellation);
+        self
     }
 
     /// Prepares the run of the task `task` of `plan`: the plan must be
@@ -232,6 +290,7 @@ impl<'a> Broker<'a> {
             version: prepared.version,
             impact: prepared.impact,
             approval: ApprovalNeed::of(prepared.impact),
+            time_limit: prepared.time_limit,
             action,
         })
     }
@@ -311,6 +370,9 @@ impl<'a> Broker<'a> {
 
         let mut command = Command::new(&run.program);
         command
+            // A process group of its own, so that the program and every
+            // process it starts can be stopped together.
+            .process_group(0)
             .args(&run.args)
             .current_dir(&run.working_directory)
             .env_clear()
@@ -334,12 +396,11 @@ impl<'a> Broker<'a> {
             Ok(child) => child,
             Err(error) => return refuse(audit, BrokerError::Start(error)),
         };
-        let stdout = child.stdout.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
-        let stderr_reader = std::thread::spawn(move || read_limited(stderr));
-        let (stdout, stdout_truncated) = read_limited(stdout);
-        let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or_default();
-        let exit_code = child.wait().ok().and_then(|status| status.code());
+        let stdout = reader(child.stdout.take().expect("piped"));
+        let stderr = reader(child.stderr.take().expect("piped"));
+        let (exit_code, stopped) = self.wait(&mut child, request.time_limit);
+        let (stdout, stdout_truncated) = collect(stdout);
+        let (stderr, stderr_truncated) = collect(stderr);
         audit
             .record(AuditEvent::Finished {
                 plan,
@@ -350,12 +411,76 @@ impl<'a> Broker<'a> {
             .map_err(BrokerError::Audit)?;
         Ok(ProgramOutput {
             exit_code,
+            stopped,
             stdout,
             stderr,
             stdout_truncated,
             stderr_truncated,
         })
     }
+}
+
+impl Broker<'_> {
+    /// Waits for `child` to end. A program that runs longer than
+    /// `time_limit`, or whose run is cancelled, is asked to stop (`SIGTERM`
+    /// to its process group) and killed with every process it started
+    /// (`SIGKILL`) if it has not ended after [`STOP_GRACE`]. Processes the
+    /// program started and left behind are killed when it ends.
+    fn wait(&self, child: &mut Child, time_limit: Duration) -> (Option<i32>, Option<Stopped>) {
+        let group = Pid::from_child(child);
+        let deadline = Instant::now() + time_limit;
+        let mut stopped = None;
+        let mut kill_at = None;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            let now = Instant::now();
+            if stopped.is_none() {
+                if self
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(Cancellation::is_cancelled)
+                {
+                    stopped = Some(Stopped::Cancelled);
+                } else if now >= deadline {
+                    stopped = Some(Stopped::TimedOut(time_limit));
+                }
+                if stopped.is_some() {
+                    let _ = kill_process_group(group, Signal::TERM);
+                    kill_at = Some(now + STOP_GRACE);
+                }
+            }
+            if kill_at.is_some_and(|at| now >= at) {
+                let _ = kill_process_group(group, Signal::KILL);
+                kill_at = None;
+            }
+            std::thread::sleep(POLL);
+        };
+        // No process of the run outlives it.
+        let _ = kill_process_group(group, Signal::KILL);
+        (status.and_then(|s| s.code()), stopped)
+    }
+}
+
+/// Reads a program's output on a thread of its own.
+fn reader(stream: impl Read + Send + 'static) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_limited(stream));
+    });
+    receiver
+}
+
+/// The output read by [`reader`]. A process outside the run's process group
+/// could keep the output open; it is not waited for longer than
+/// [`STOP_GRACE`], and what it wrote is then marked as truncated.
+fn collect(receiver: mpsc::Receiver<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    receiver
+        .recv_timeout(STOP_GRACE)
+        .unwrap_or((Vec::new(), true))
 }
 
 /// Makes sure that the working directory, the project's `files/`

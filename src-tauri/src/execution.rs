@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use text2create_broker::{Action, ApprovalDecision, Broker, ProgramOutput, Programs, RunRequest};
+use text2create_broker::{
+    Action, ApprovalDecision, Broker, Cancellation, ProgramOutput, Programs, RunRequest,
+};
 use text2create_ir::ids::{PlanId, TaskId};
 use text2create_ir::source::Clock;
 use text2create_orchestrator::{CHANGED, Orchestrator, Step};
@@ -166,6 +168,8 @@ pub struct ApprovalView {
     pub hardware: Vec<&'static str>,
     /// Whether project content is sent to the AI model in the AI settings.
     pub ai_model: bool,
+    /// How long the program may run before it is stopped, in seconds.
+    pub time_limit_seconds: u64,
 }
 
 fn approval_view(request: &RunRequest) -> ApprovalView {
@@ -192,6 +196,7 @@ fn approval_view(request: &RunRequest) -> ApprovalView {
         network: Vec::new(),
         hardware: Vec::new(),
         ai_model: false,
+        time_limit_seconds: request.time_limit.as_secs(),
     };
     match &request.action {
         Action::Program(run) => {
@@ -302,10 +307,13 @@ pub enum RunDecision {
 // --------------------------------------------------------------- service
 
 /// The tools and programs of executions: the built-in registry, and no
-/// program search directory yet (#33).
+/// program search directory yet (#33). `stop` stops the program that is
+/// running (#27); it is shared without the project lock, which a running
+/// program's step holds.
 pub struct Tools {
     pub registry: Registry,
     pub search: Vec<std::path::PathBuf>,
+    pub stop: Cancellation,
 }
 
 impl Default for Tools {
@@ -313,6 +321,7 @@ impl Default for Tools {
         Self {
             registry: text2create_tools::builtin::registry(),
             search: Vec::new(),
+            stop: Cancellation::new(),
         }
     }
 }
@@ -320,7 +329,8 @@ impl Default for Tools {
 impl Tools {
     fn broker(&self, project: &OpenProject) -> Result<Broker<'_>, String> {
         let programs = Programs::new(self.search.clone()).map_err(|e| e.to_string())?;
-        Ok(Broker::new(&self.registry, programs, project.directory()))
+        Ok(Broker::new(&self.registry, programs, project.directory())
+            .with_cancellation(self.stop.clone()))
     }
 }
 
@@ -620,6 +630,9 @@ pub fn run_execution_for(
     mut events: impl FnMut(ExecutionEvent) -> bool,
 ) -> Result<RunView, String> {
     loop {
+        // A stop applies to the program that is running; one asked for
+        // between programs does not stop the next.
+        tools.stop.reset();
         let next = lock(projects)?.execution_step(id, tools)?;
         match next {
             Next::Ended(event) => {
@@ -685,6 +698,14 @@ pub async fn run_execution(
     })
     .await
     .map_err(|_| "The execution stopped unexpectedly.".to_owned())?
+}
+
+/// Stops the program that is running, if any: it and every process it
+/// started are stopped, and its task fails (#27). The project lock is not
+/// taken, because the running program's step holds it.
+#[tauri::command]
+pub fn stop_running_task(tools: tauri::State<'_, ToolsState>) {
+    tools.stop.cancel();
 }
 
 /// Stores the user's decision about a run that waits for approval.
@@ -820,6 +841,7 @@ mod tests {
                 ..Permissions::default()
             },
             impact,
+            time_limit: std::time::Duration::from_secs(60),
         };
         let mut registry = Registry::new();
         registry
@@ -837,6 +859,7 @@ mod tests {
         Tools {
             registry,
             search: vec![bin],
+            stop: Cancellation::new(),
         }
     }
 
@@ -1094,5 +1117,57 @@ mod tests {
             service.pause_execution(&id).unwrap_err(),
             "No execution is in progress."
         );
+    }
+
+    #[test]
+    fn a_running_program_is_stopped_without_waiting_for_the_project_lock() {
+        let dir = TempDir::new("stop");
+        let tools = tools(&dir, Impact::ProjectChange);
+        // The program writes a file once it has started and never ends.
+        fs::write(
+            dir.0.join("bin/t2c-build"),
+            "#!/bin/sh\necho started > started\nwhile true; do /bin/sleep 1; done\n",
+        )
+        .unwrap();
+        let (state, id, plan) = service(&dir, "embedded.compile_firmware");
+        lock(&state).unwrap().start_execution(&id, &plan).unwrap();
+        let files = dir
+            .0
+            .join("projects")
+            .join(&id)
+            .join(text2create_store::FILES_DIRECTORY);
+        let (view, events) = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| run(&state, &tools, &id));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !files.join("started").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // What `stop_running_task` does; the runner holds the lock.
+            assert!(state.try_lock().is_err());
+            tools.stop.cancel();
+            runner.join().unwrap()
+        });
+        assert!(
+            matches!(&view.outcome, RunOutcome::Blocked { tasks } if tasks.len() == 1),
+            "{:?}",
+            view.outcome
+        );
+        assert!(
+            matches!(&view.execution.tasks[0].state, TaskStateView::Failed { reason, .. } if reason == text2create_orchestrator::STOPPED),
+            "{:?}",
+            view.execution.tasks[0].state
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [ExecutionEvent::TaskEnded { state, .. }] if state == "failed"
+        ));
+        // The next run is not stopped by the earlier stop.
+        fs::write(dir.0.join("bin/t2c-build"), "#!/bin/sh\necho built\n").unwrap();
+        lock(&state)
+            .unwrap()
+            .retry_task(&id, &view.execution.tasks[0].task, &tools)
+            .unwrap();
+        let (view, _) = run(&state, &tools, &id);
+        assert_eq!(view.outcome, RunOutcome::Finished);
     }
 }

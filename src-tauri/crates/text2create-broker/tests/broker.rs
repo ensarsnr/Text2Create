@@ -4,11 +4,13 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use text2create_broker::{
     Action, Approval, ApprovalDecision, ApprovalNeed, Audit, AuditEvent, Broker, BrokerError,
-    ENVIRONMENT, MAX_OUTPUT_BYTES, Programs, ProgramsError, ProjectAudit,
+    Cancellation, ENVIRONMENT, MAX_OUTPUT_BYTES, Programs, ProgramsError, ProjectAudit, STOP_GRACE,
+    Stopped,
 };
 use text2create_ir::change::ChangeSet;
 use text2create_ir::domain::{DomainCodec, DomainRegistry};
@@ -88,6 +90,7 @@ fn descriptor(id: &str, impact: Impact) -> ToolDescriptor {
             ..Permissions::default()
         },
         impact,
+        time_limit: std::time::Duration::from_secs(60),
     }
 }
 
@@ -830,4 +833,153 @@ fn the_files_directory_is_created_if_missing_and_never_a_link() {
     ));
     assert!(matches!(audit.last(), Some(AuditEvent::Refused { .. })));
     assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+}
+
+// ------------------------------------------------- time limits and stopping
+
+/// The registry with the compile tool's time limit set to `limit`.
+fn registry_with_limit(limit: Duration) -> Registry {
+    let mut descriptor = descriptor("test.compile", Impact::ProjectChange);
+    descriptor.time_limit = limit;
+    let mut registry = Registry::new();
+    registry
+        .register(FakeTool::new(descriptor, compile))
+        .unwrap();
+    registry
+}
+
+/// Whether the process `pid` still exists.
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Waits up to five seconds for the process whose id is in `file` to end.
+fn ends(file: &Path) -> bool {
+    let pid = fs::read_to_string(file).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !alive(&pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn a_hanging_program_is_stopped_at_its_time_limit_with_every_process_it_started() {
+    let mut setup = setup("time-limit");
+    // Long enough for a new program to start on a busy macOS runner.
+    let limit = Duration::from_secs(3);
+    setup.registry = registry_with_limit(limit);
+    // It ignores the request to stop, and so does the process it starts,
+    // so both must be killed.
+    write_program(
+        &setup.bin,
+        PROGRAM,
+        "#!/bin/sh\ntrap '' TERM\n/bin/sleep 60 &\necho $! > child.pid\necho started\nwhile true; do /bin/sleep 1; done\n",
+    );
+    let plan = plan(approved(), &[("test.compile", "firmware/fan/fan.ino")]);
+    let broker = setup.broker();
+    let mut audit = Vec::new();
+    let request = broker
+        .prepare(&plan, first_task(&plan), &mut audit)
+        .unwrap();
+    assert_eq!(request.time_limit, limit);
+    let started = Instant::now();
+    let output = broker.run(&request, None, &mut audit).unwrap();
+    let took = started.elapsed();
+    assert_eq!(output.stopped, Some(Stopped::TimedOut(limit)));
+    assert!(!output.succeeded());
+    assert_eq!(output.exit_code, None);
+    assert_eq!(output.stdout, b"started\n");
+    assert!(took >= limit, "{took:?}");
+    assert!(
+        took < limit + STOP_GRACE + Duration::from_secs(3),
+        "{took:?}"
+    );
+    assert!(ends(&setup.project.join("files/child.pid")));
+    assert!(matches!(
+        audit.last(),
+        Some(AuditEvent::Finished {
+            exit_code: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn cancelling_a_running_program_stops_it_and_the_processes_it_started() {
+    let setup = setup("cancel");
+    write_program(
+        &setup.bin,
+        PROGRAM,
+        "#!/bin/sh\n/bin/sleep 60 &\necho $! > child.pid\n/bin/sleep 60\n",
+    );
+    let plan = plan(approved(), &[("test.compile", "firmware/fan/fan.ino")]);
+    let cancellation = Cancellation::new();
+    let broker = setup.broker().with_cancellation(cancellation.clone());
+    let mut audit = Vec::new();
+    let request = broker
+        .prepare(&plan, first_task(&plan), &mut audit)
+        .unwrap();
+    // Stops the program once it has started the process; a new program can
+    // take a while to start on macOS.
+    let stopper = std::thread::spawn({
+        let cancellation = cancellation.clone();
+        let pid = setup.project.join("files/child.pid");
+        move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !pid.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            cancellation.cancel();
+        }
+    });
+    let started = Instant::now();
+    let output = broker.run(&request, None, &mut audit).unwrap();
+    stopper.join().unwrap();
+    assert_eq!(output.stopped, Some(Stopped::Cancelled));
+    assert!(!output.succeeded());
+    assert!(started.elapsed() < Duration::from_secs(25));
+    assert!(ends(&setup.project.join("files/child.pid")));
+
+    // A reset cancellation lets the next run end on its own.
+    cancellation.reset();
+    write_program(&setup.bin, PROGRAM, SCRIPT);
+    let request = broker
+        .prepare(&plan, first_task(&plan), &mut audit)
+        .unwrap();
+    let output = broker.run(&request, None, &mut audit).unwrap();
+    assert!(output.succeeded(), "{output:?}");
+}
+
+#[test]
+fn processes_a_program_leaves_behind_are_stopped_when_it_ends() {
+    let setup = setup("left-behind");
+    // The process left behind keeps the output open.
+    write_program(
+        &setup.bin,
+        PROGRAM,
+        "#!/bin/sh\n/bin/sleep 60 &\necho $! > child.pid\necho done\nexit 0\n",
+    );
+    let plan = plan(approved(), &[("test.compile", "firmware/fan/fan.ino")]);
+    let broker = setup.broker();
+    let mut audit = Vec::new();
+    let request = broker
+        .prepare(&plan, first_task(&plan), &mut audit)
+        .unwrap();
+    let started = Instant::now();
+    let output = broker.run(&request, None, &mut audit).unwrap();
+    assert!(output.succeeded(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert!(!output.stdout_truncated);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(ends(&setup.project.join("files/child.pid")));
 }

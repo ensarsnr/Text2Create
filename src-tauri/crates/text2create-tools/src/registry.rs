@@ -80,6 +80,8 @@ pub struct PreparedRun {
     pub params: ValidParams,
     /// The program run or application step to perform.
     pub run: Run,
+    /// The tool's time limit ([`ToolDescriptor::time_limit`]).
+    pub time_limit: std::time::Duration,
 }
 
 /// A task of a plan that cannot run as planned: no tool is registered for
@@ -205,6 +207,7 @@ impl Registry {
             impact: descriptor.impact,
             params,
             run,
+            time_limit: descriptor.time_limit,
         })
     }
 

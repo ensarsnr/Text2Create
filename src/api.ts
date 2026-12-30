@@ -665,6 +665,8 @@ export interface RunApproval {
   network: string[];
   hardware: ("serial_port" | "usb_device")[];
   ai_model: boolean;
+  /** How long the program may run before it is stopped, in seconds. */
+  time_limit_seconds: number;
 }
 
 /** Why `runExecution` stopped, with the execution as it is now. */
@@ -746,6 +748,15 @@ export function cancelTask(project: string, task: string): Promise<Execution> {
 /** Makes a new attempt of a failed or cancelled task. */
 export function retryTask(project: string, task: string): Promise<Execution> {
   return invoke<Execution>("retry_task", { project, task });
+}
+
+/**
+ * Stops the program that is running, if any, with every process it started
+ * (#27). Its task fails, and `runExecution` goes on with the tasks that do
+ * not depend on it.
+ */
+export function stopRunningTask(): Promise<void> {
+  return invoke<void>("stop_running_task");
 }
 
 /**

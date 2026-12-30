@@ -7,13 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use text2create_broker::{ApprovalDecision, AuditEvent, Broker, Programs, RunRequest};
+use text2create_broker::{
+    ApprovalDecision, AuditEvent, Broker, Cancellation, Programs, RunRequest,
+};
 use text2create_ir::change::ChangeSet;
 use text2create_ir::domain::{DomainCodec, DomainRegistry};
 use text2create_ir::ids::{PlanId, ProjectId, TaskId};
 use text2create_ir::scalar::{Kind, ProjectPath, Timestamp};
 use text2create_ir::source::{Clock, IdGenerator, Source};
-use text2create_orchestrator::{CANCELLED, CHANGED, Orchestrator, REJECTED, Step};
+use text2create_orchestrator::{
+    CANCELLED, CHANGED, Orchestrator, REJECTED, STOPPED, Step, duration,
+};
 use text2create_store::{
     ExecutionId, ExecutionState, FILES_DIRECTORY, INTERRUPTED, OpenProject, ProjectStore,
     TaskState, Transition,
@@ -78,7 +82,7 @@ impl DomainCodec for TestDomain {
         1
     }
     fn action_kinds(&self) -> &'static [&'static str] {
-        &["compile", "download", "fail", "generate", "publish"]
+        &["compile", "download", "fail", "generate", "hang", "publish"]
     }
 }
 
@@ -111,6 +115,7 @@ fn descriptor(id: &str, impact: Impact, program: &'static str) -> ToolDescriptor
             ..Permissions::default()
         },
         impact,
+        time_limit: std::time::Duration::from_secs(60),
     }
 }
 
@@ -145,6 +150,12 @@ fn registry() -> Registry {
             descriptor("test.fail", Impact::ProjectChange, "t2c-fail"),
             |p| invocation("t2c-fail", p),
         ))
+        .unwrap();
+    // A program that never ends, with the shortest time limit.
+    let mut hang = descriptor("test.hang", Impact::ProjectChange, "t2c-hang");
+    hang.time_limit = std::time::Duration::from_secs(1);
+    registry
+        .register(FakeTool::new(hang, |p| invocation("t2c-hang", p)))
         .unwrap();
     let mut app = descriptor("test.generate", Impact::ProjectChange, "unused");
     app.performer = Performer::Application;
@@ -195,6 +206,8 @@ struct Env {
     plan: PlanId,
     /// The plan's tasks, in order.
     tasks: Vec<TaskId>,
+    /// Stops the program that is running.
+    stop: Cancellation,
 }
 
 /// A task of the test plan: action, sketch, and the indices of the tasks it
@@ -207,6 +220,11 @@ impl Env {
         let bin = root.0.join("bin");
         write_program(&bin, "t2c-record", RECORD);
         write_program(&bin, "t2c-fail", "#!/bin/sh\nexit 3\n");
+        write_program(
+            &bin,
+            "t2c-hang",
+            "#!/bin/sh\nwhile true; do /bin/sleep 1; done\n",
+        );
         let mut env = Self {
             root,
             bin,
@@ -216,6 +234,7 @@ impl Env {
             id: ProjectId::from_uuid(uuid::Uuid::nil()),
             plan: PlanId::from_uuid(uuid::Uuid::nil()),
             tasks: Vec::new(),
+            stop: Cancellation::new(),
         };
         let mut project = env
             .store()
@@ -297,7 +316,8 @@ impl Env {
             &self.registry,
             Programs::new(vec![self.bin.clone()]).unwrap(),
             project.directory(),
-        );
+        )
+        .with_cancellation(self.stop.clone());
         f(
             &Orchestrator::new(&broker),
             project,
@@ -722,4 +742,48 @@ fn a_consequential_step_of_the_application_waits_for_approval_first() {
         env.state(&project, execution, 0),
         TaskState::Running { .. }
     ));
+}
+
+#[test]
+fn a_program_that_runs_too_long_fails_with_its_time_limit() {
+    let (mut env, mut project) = Env::new("hang", &[("test.hang", "firmware/a.ino", &[])]);
+    let execution = env.start(&mut project);
+    let (task, state) = ran_state(env.step(&mut project, execution));
+    assert_eq!(task, env.tasks[0]);
+    assert!(
+        matches!(
+            state,
+            TaskState::Failed { ref reason, request: Some(_) }
+                if reason == "The program ran longer than its time limit of 1 second and was stopped."
+        ),
+        "{state:?}"
+    );
+    // It can be retried like any failed task.
+    let task = env.tasks[0];
+    env.with(&mut project, |o, p, clock, ids| {
+        o.retry_task(p, execution, task, clock, ids).unwrap()
+    });
+    assert_eq!(env.state(&project, execution, 0), TaskState::Pending);
+}
+
+#[test]
+fn a_program_the_user_stops_fails_and_says_so() {
+    let (mut env, mut project) = Env::new("stop", &[("test.hang", "firmware/a.ino", &[])]);
+    let execution = env.start(&mut project);
+    // A stop asked for before the program starts stops it as it starts.
+    env.stop.cancel();
+    let (_, state) = ran_state(env.step(&mut project, execution));
+    assert!(
+        matches!(state, TaskState::Failed { ref reason, .. } if reason == STOPPED),
+        "{state:?}"
+    );
+}
+
+#[test]
+fn time_limits_are_shown_in_words() {
+    use std::time::Duration;
+    assert_eq!(duration(Duration::from_secs(1)), "1 second");
+    assert_eq!(duration(Duration::from_secs(90)), "90 seconds");
+    assert_eq!(duration(Duration::from_secs(60)), "1 minute");
+    assert_eq!(duration(Duration::from_secs(600)), "10 minutes");
 }

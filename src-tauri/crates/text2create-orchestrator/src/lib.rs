@@ -40,7 +40,7 @@
 
 use text2create_broker::{
     Action, Approval, ApprovalDecision, ApprovalNeed, Broker, BrokerError, ProgramOutput,
-    ProjectAudit, RunRequest,
+    ProjectAudit, RunRequest, Stopped,
 };
 use text2create_ir::ids::TaskId;
 use text2create_ir::model::Plan;
@@ -56,6 +56,9 @@ pub const REJECTED: &str = "You rejected the run.";
 pub const CANCELLED: &str = "You cancelled the execution.";
 
 /// The reason of a task whose run changed after the user approved it.
+/// Why a task failed whose program the user stopped (#27).
+pub const STOPPED: &str = "You stopped the program.";
+
 pub const CHANGED: &str = "The run changed after you approved it, so it did not start. Retry the task to review it again.";
 
 /// What one step of an execution did, or why it did nothing.
@@ -330,9 +333,14 @@ impl<'a> Orchestrator<'a> {
                 Ok(ran(run, Some(output)))
             }
             Ok(output) => {
-                let reason = match output.exit_code {
-                    Some(code) => format!("The program ended with exit code {code}."),
-                    None => "The program was stopped by a signal.".to_owned(),
+                let reason = match (output.stopped, output.exit_code) {
+                    (Some(Stopped::Cancelled), _) => STOPPED.to_owned(),
+                    (Some(Stopped::TimedOut(limit)), _) => format!(
+                        "The program ran longer than its time limit of {} and was stopped.",
+                        duration(limit)
+                    ),
+                    (None, Some(code)) => format!("The program ended with exit code {code}."),
+                    (None, None) => "The program was stopped by a signal.".to_owned(),
                 };
                 let run = project.transition_task(
                     execution,
@@ -482,5 +490,20 @@ fn ran(run: TaskRun, output: Option<ProgramOutput>) -> Step {
         task: run.task,
         state: run.state,
         output,
+    }
+}
+
+/// A time limit for the user: "90 seconds", "1 minute", "10 minutes".
+pub fn duration(limit: std::time::Duration) -> String {
+    let seconds = limit.as_secs();
+    let (n, unit) = if seconds >= 60 && seconds.is_multiple_of(60) {
+        (seconds / 60, "minute")
+    } else {
+        (seconds, "second")
+    };
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
     }
 }

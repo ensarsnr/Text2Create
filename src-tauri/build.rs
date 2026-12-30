@@ -38,6 +38,7 @@ fn main() {
             "cancel_execution",
             "cancel_task",
             "retry_task",
+            "stop_running_task",
         ]),
     ))
     .expect("failed to run tauri-build");

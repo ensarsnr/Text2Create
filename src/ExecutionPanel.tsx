@@ -18,6 +18,7 @@ import {
   retryTask,
   runExecution,
   startExecution,
+  stopRunningTask,
   type Execution,
   type ExecutionEvent,
   type ExecutionRun,
@@ -56,6 +57,7 @@ export function ExecutionPanel({
   const [stop, setStop] = useState<Stop | null>(null);
   const [events, setEvents] = useState<ExecutionEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
   const titles = new Map(plan.tasks.map((t) => [t.id, t.title]));
   const title = (task: string) => titles.get(task) ?? task;
 
@@ -78,6 +80,17 @@ export function ExecutionPanel({
       setError(errorMessage(failure));
     } finally {
       setRunning(false);
+      setStopping(false);
+    }
+  }
+
+  async function stopProgram() {
+    setStopping(true);
+    try {
+      await stopRunningTask();
+    } catch (failure) {
+      setError(errorMessage(failure));
+      setStopping(false);
     }
   }
 
@@ -204,9 +217,16 @@ export function ExecutionPanel({
       </ol>
 
       {running && (
-        <p className="message progress" role="status">
-          Running tasks… Each task that ends appears here.
-        </p>
+        <div className="message progress running-note" role="status">
+          <span>
+            {stopping
+              ? "Stopping the program…"
+              : "Running tasks… Each task that ends appears here. A program that runs longer than its time limit is stopped."}
+          </span>
+          <button type="button" onClick={() => void stopProgram()} disabled={stopping}>
+            Stop the program
+          </button>
+        </div>
       )}
       {stop === "finished" && (
         <p className="message success" role="status">
@@ -299,6 +319,12 @@ export function ExecutionPanel({
   );
 }
 
+/** A time limit in words: "90 seconds", "10 minutes". */
+function duration(seconds: number) {
+  const [n, unit] = seconds >= 60 && seconds % 60 === 0 ? [seconds / 60, "minute"] : [seconds, "second"];
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+
 function isFinal(run: TaskRun) {
   return ["succeeded", "failed", "cancelled", "skipped"].includes(run.state);
 }
@@ -385,6 +411,7 @@ function ApprovalDialog({
         {approval.hardware.length > 0 && (
           <Row term="Devices">{approval.hardware.map((h) => HARDWARE[h]).join(", ")}</Row>
         )}
+        <Row term="Time limit">{duration(approval.time_limit_seconds)}</Row>
         {approval.ai_model && (
           <Row term="AI model">Project content is sent to the AI model in your AI settings.</Row>
         )}

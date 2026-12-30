@@ -1104,6 +1104,7 @@ describe("running an approved plan", () => {
     network: [],
     hardware: ["serial_port"],
     ai_model: false,
+    time_limit_seconds: 600,
   };
 
   function send(args: InvokeArgs | undefined, event: ExecutionEvent) {
@@ -1197,6 +1198,7 @@ describe("running an approved plan", () => {
     expect(within(dialog).getByText("/projects/p/files")).toBeTruthy();
     expect(within(dialog).getByText("A serial port")).toBeTruthy();
     expect(within(dialog).getByText(digest("d"))).toBeTruthy();
+    expect(within(dialog).getByText("10 minutes")).toBeTruthy();
     expect(calls.some((c) => c.cmd === "decide_run")).toBe(false);
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Allow" }));
@@ -1292,5 +1294,32 @@ describe("running an approved plan", () => {
       await screen.findByText("The execution is paused. No task starts until you resume it."),
     ).toBeTruthy();
     expect(calls.filter((c) => c.cmd === "run_execution")).toHaveLength(1);
+  });
+
+  it("stops the running program while the tasks run", async () => {
+    const pending = execution([run(TASK_1, { state: "pending" })]);
+    const failed = execution([run(TASK_1, { state: "failed", reason: "You stopped the program.", request: digest("a") })]);
+    let finish: (value: unknown) => void = () => {};
+    const calls = mockCommands({
+      list_projects: () => projects,
+      open_project: () => approvedView(),
+      current_execution: () => pending,
+      run_execution: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      stop_running_task: () => {
+        finish({ outcome: "blocked", tasks: [TASK_1], execution: failed });
+        return null;
+      },
+    });
+    render(<App />);
+    await openFanController();
+    goTo("Plan");
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Stop the program" }));
+    expect(await screen.findByText("You stopped the program.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Stop the program" })).toBeNull();
+    expect(calls.filter((c) => c.cmd === "stop_running_task")).toHaveLength(1);
   });
 });

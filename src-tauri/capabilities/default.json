@@ -37,6 +37,7 @@
     "allow-resume-execution",
     "allow-cancel-execution",
     "allow-cancel-task",
-    "allow-retry-task"
+    "allow-retry-task",
+    "allow-stop-running-task"
   ]
 }
