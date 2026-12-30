@@ -135,10 +135,10 @@ jobs:
         working-directory: src-tauri
         run: |
           crates="text2create-ai text2create-broker text2create-domains text2create-ir text2create-providers"
-          crates="$crates text2create-store text2create-tools text2create-understand"
+          crates="$crates text2create-orchestrator text2create-store text2create-tools text2create-understand"
           for crate in $crates; do
             if cargo tree --locked -p "$crate" -e normal,build,dev --prefix none --format '{p}' | awk '{print $1}' | grep -i tauri; then
-              echo "::error::$crate must not depend on Tauri (ADR-0014, ADR-0015, ADR-0020, ADR-0022, ADR-0024, ADR-0028, ADR-0029, ADR-0034)"
+              echo "::error::$crate must not depend on Tauri (ADR-0014, ADR-0015, ADR-0020, ADR-0022, ADR-0024, ADR-0028, ADR-0029, ADR-0034, ADR-0035)"
               exit 1
             fi
           done

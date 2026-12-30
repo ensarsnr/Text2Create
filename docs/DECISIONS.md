@@ -985,7 +985,14 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
   - A running task cannot be cancelled until stopping programs exists ([#27](https://github.com/ensarsnr/Text2Create/issues/27)).
 - **Pause** stops new tasks from starting; a running task ends normally. Only a `running` execution starts tasks. An execution finishes only when every latest attempt has ended.
 - **Restarts:** a task run is `running` in the database only while the application runs it. When a project is opened, such runs are marked as failed because they were interrupted (`recover_interrupted_runs`). They are not run again automatically, because nothing tells whether the program completed, and running a consequential step twice could repeat its effects. The user can retry them. Waiting approvals, pending tasks, and pause survive a restart unchanged.
-- **The orchestrator (next part of #25)** drives an execution sequentially in dependency order: it prepares each ready task through the broker, waits for the user's approval when the broker requires one, and records each state change before and after the run. It never runs a tool except through the broker. The application commands and progress events follow it.
+- **The orchestrator** (`text2create-orchestrator` crate, no Tauri dependency) drives an execution one step at a time, sequentially:
+  - Each step takes the first task in the plan's order whose dependencies have succeeded or are skipped by the plan and that is pending or waiting for a decided approval. While a task runs, no other task starts.
+  - It prepares the task through the broker; a refusal fails the task with the broker's reason.
+  - A run that needs approval is recorded as waiting, and the step returns the exact request for the approval dialog. Once the user's decision is stored, the next step takes it (each decision is used once). A rejection cancels the task. An approval runs the request only if preparing the task again gives the same request digest; otherwise the task fails and a retry shows the new request.
+  - A step of the application (ADR-0032) is recorded as running and handed to the application, which reports the outcome.
+  - Any other run is recorded as running before the broker starts the program, and as succeeded or failed (with the exit code) after it ended.
+  - The execution finishes on its own when every task succeeded or was skipped. When failed or cancelled tasks block the rest, the step reports them; the user retries them or cancels the execution, which cancels every task that has not started and finishes it.
+  - The orchestrator never runs a tool except through the broker. The application commands, progress events, and the approval dialog follow it (#25, #29).
 
 **Alternatives considered:**
 
@@ -993,6 +1000,8 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - Running interrupted tasks again automatically: simpler resumption, but it could repeat effects outside the project.
 - One type per state (typestate): states are read back from the database at run time, so a checked transition function with a test of every pair of state and transition gives the same guarantee at the only place where states change.
 - Marking the dependents of a failed task as skipped: retrying the failed task would then need to reopen them.
+- Blocking the dependents of a task the plan skips: the user reviewed the plan and chose to skip it, and its dependents could then never run.
+- Using an approval without preparing the task again: the plan, the tool, the program, or the files could have changed since the user saw the request; the broker would refuse a changed program, but not a request that changed in another way and was no longer the one approved.
 
 **Consequences:**
 

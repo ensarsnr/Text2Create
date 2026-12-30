@@ -1,0 +1,23 @@
+[package]
+name = "text2create-orchestrator"
+version = "0.1.0"
+description = "The single orchestrator of Text2Create: runs executions of approved plans through the execution broker"
+authors = ["The Text2Create Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/ensarsnr/Text2Create"
+publish = false
+edition = "2024"
+rust-version = "1.92"
+
+# This crate must not depend on Tauri (ADR-0035). CI verifies this.
+# Every dependency is already used by another crate of the workspace.
+[dependencies]
+text2create-broker = { path = "../text2create-broker" }
+text2create-ir = { path = "../text2create-ir" }
+text2create-store = { path = "../text2create-store" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+serde_json = "1.0.154"
+text2create-tools = { path = "../text2create-tools", features = ["fake"] }
+uuid = "1.29.3"
