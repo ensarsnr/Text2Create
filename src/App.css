@@ -1698,3 +1698,14 @@ select:focus-visible {
   margin: 0;
   padding-left: 1.25rem;
 }
+
+.inline-field {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.inline-field input {
+  flex: 1;
+  min-width: 0;
+}

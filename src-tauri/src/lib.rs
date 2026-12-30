@@ -46,12 +46,10 @@ pub fn run() {
             // identifier; only the model choice is written to the data
             // directory (ADR-0021).
             let store = secrets::system_store(&app.config().identifier);
+            let (providers, ollama) = ai_settings::providers();
             app.manage::<ai_settings::AiSettingsState>(Mutex::new(
-                ai_settings::AiSettingsService::new(
-                    store,
-                    app.path().app_data_dir()?,
-                    ai_settings::providers(),
-                ),
+                ai_settings::AiSettingsService::new(store, app.path().app_data_dir()?, providers)
+                    .with_ollama_endpoint(ollama),
             ));
             app.manage(ai_requests::RunningRequests::default());
             app.manage(understand::ClarificationState::default());
@@ -79,6 +77,7 @@ pub fn run() {
             ai_settings::select_model,
             ai_settings::test_provider_connection,
             ai_settings::refresh_provider_models,
+            ai_settings::set_ollama_endpoint,
             ai_requests::run_ai_request,
             ai_requests::cancel_ai_request,
             understand::extract_requirements,

@@ -49,6 +49,7 @@ function settings(keyStored: boolean, models: ModelInfo[] = []): AiSettings {
         key_stored: keyStored,
         lists_models: false,
         models,
+        endpoint: null,
       },
     ],
     selected: null,
@@ -290,7 +291,11 @@ const OLLAMA_MODELS = [
   model("qwen3:8b", { context_tokens: 8192, max_output_tokens: 4096, tool_calling: true }),
 ];
 
-function localSettings(models: ModelInfo[] = [], selected: string | null = null): AiSettings {
+function localSettings(
+  models: ModelInfo[] = [],
+  selected: string | null = null,
+  endpoint = "http://127.0.0.1:11434",
+): AiSettings {
   return {
     providers: [
       settings(false).providers[0],
@@ -301,6 +306,7 @@ function localSettings(models: ModelInfo[] = [], selected: string | null = null)
         key_stored: false,
         lists_models: true,
         models,
+        endpoint,
       },
     ],
     selected: selected ? { provider: "ollama", model: selected } : null,
@@ -415,6 +421,7 @@ function geminiSettings(keyStored: boolean, models: ModelInfo[] = []): AiSetting
         key_stored: keyStored,
         lists_models: true,
         models,
+        endpoint: null,
       },
     ],
     selected: null,
@@ -459,5 +466,57 @@ describe("AI settings for Gemini", () => {
       .getAllByRole("option")
       .map((o) => o.textContent);
     expect(options).toEqual(["Choose a model", "gemini-test-flash"]);
+  });
+});
+
+describe("the address of Ollama", () => {
+  it("moves Ollama to a computer in the Tailscale network and back", async () => {
+    let current = localSettings();
+    const calls = mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => current,
+      set_ollama_endpoint: (args) => {
+        const endpoint = (args as { endpoint: string }).endpoint.trim();
+        current = localSettings([], null, endpoint === "" ? "http://127.0.0.1:11434" : endpoint);
+        return current;
+      },
+    });
+    await chooseOllama();
+    const field = screen.getByLabelText("Address of Ollama") as HTMLInputElement;
+    expect(field.value).toBe("http://127.0.0.1:11434");
+    expect((screen.getByRole("button", { name: "Save address" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(field, { target: { value: "http://100.101.102.103:11434" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save address" }));
+    expect(
+      await screen.findByText(
+        "Ollama is now used at http://100.101.102.103:11434. Refresh the models to see the ones installed there.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText("Runs on another computer · No API key needed")).toBeTruthy();
+    expect(calls.find((c) => c.cmd === "set_ollama_endpoint")?.args).toEqual({
+      endpoint: "http://100.101.102.103:11434",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Use this Mac" }));
+    expect(await screen.findByText("Runs on this Mac · No API key needed")).toBeTruthy();
+    expect(calls.filter((c) => c.cmd === "set_ollama_endpoint").at(-1)?.args).toEqual({ endpoint: "" });
+  });
+
+  it("shows why an address is refused", async () => {
+    mockCommands({
+      list_projects: () => projects,
+      ai_settings: () => localSettings(),
+      set_ollama_endpoint: () => {
+        throw "This address cannot be used: the provider endpoint must use HTTPS, unless it is on this computer or in your Tailscale network.";
+      },
+    });
+    await chooseOllama();
+    fireEvent.change(screen.getByLabelText("Address of Ollama"), {
+      target: { value: "http://192.168.1.20:11434" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save address" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("in your Tailscale network");
+    expect(screen.getByText("Runs on this Mac · No API key needed")).toBeTruthy();
   });
 });

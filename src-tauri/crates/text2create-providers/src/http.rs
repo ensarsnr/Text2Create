@@ -1,6 +1,8 @@
 //! The HTTP client shared by the adapters (ADR-0022).
 
-use std::net::IpAddr;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -22,15 +24,33 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 pub(crate) struct Endpoint {
     /// The URL without a trailing slash.
     base: String,
-    /// Whether it is plain HTTP on this computer (`localhost`, `127.0.0.1`,
-    /// or `::1`), which is only used for local servers and tests.
-    local: bool,
+    /// Where plain HTTP goes, or `None` for HTTPS.
+    plain: Option<PlainHttp>,
+}
+
+/// The hosts that a plain HTTP endpoint may have. Plain HTTP is not
+/// encrypted, so it is used only where the network is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlainHttp {
+    /// This computer: `localhost`, `127.0.0.1`, or `::1`.
+    Local,
+    /// A computer of the user's Tailscale network, whose traffic Tailscale
+    /// encrypts (ADR-0026): an address in `100.64.0.0/10` or
+    /// `fd7a:115c:a1e0::/48`, or a name under `.ts.net` that resolves only
+    /// to such addresses.
+    Tailscale,
 }
 
 impl Endpoint {
     /// Accepts an HTTPS URL, or an HTTP URL on this computer, without
     /// credentials, query, or fragment.
     pub(crate) fn parse(url: &str) -> Result<Self, ProviderError> {
+        Self::parse_allowing(url, false)
+    }
+
+    /// Like [`Endpoint::parse`], and with `tailscale`, also plain HTTP to a
+    /// computer of the user's Tailscale network ([`PlainHttp::Tailscale`]).
+    pub(crate) fn parse_allowing(url: &str, tailscale: bool) -> Result<Self, ProviderError> {
         let invalid = |reason: &str| ProviderError::InvalidRequest {
             reason: format!("the provider endpoint {reason}"),
         };
@@ -44,20 +64,26 @@ impl Endpoint {
                 "must not contain credentials, a query, or a fragment",
             ));
         }
-        let local = match parsed.scheme() {
-            "https" => false,
-            "http" if is_local(&parsed) => true,
+        let plain = match parsed.scheme() {
+            "https" => None,
+            "http" if is_local(&parsed) => Some(PlainHttp::Local),
+            "http" if tailscale && is_tailscale(&parsed) => Some(PlainHttp::Tailscale),
+            "http" if tailscale => {
+                return Err(invalid(
+                    "must use HTTPS, unless it is on this computer or in your Tailscale network",
+                ));
+            }
             _ => return Err(invalid("must use HTTPS")),
         };
         Ok(Self {
             base: parsed.as_str().trim_end_matches('/').to_owned(),
-            local,
+            plain,
         })
     }
 
     /// Whether the endpoint is plain HTTP on this computer.
     pub(crate) fn is_local(&self) -> bool {
-        self.local
+        self.plain == Some(PlainHttp::Local)
     }
 
     /// The URL without a trailing slash.
@@ -79,9 +105,14 @@ impl Endpoint {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(concat!("Text2Create/", env!("CARGO_PKG_VERSION")))
-            .https_only(!self.local);
-        if self.local {
+            .https_only(self.plain.is_none());
+        if self.plain.is_some() {
             builder = builder.no_proxy();
+        }
+        if self.plain == Some(PlainHttp::Tailscale) {
+            // A `.ts.net` name is used only if it resolves to Tailscale
+            // addresses, so plain HTTP never leaves the Tailscale network.
+            builder = builder.dns_resolver(Arc::new(TailscaleOnly));
         }
         builder.build().map_err(|_| ProviderError::Unavailable {
             reason: "the HTTP client could not be set up".to_owned(),
@@ -99,6 +130,66 @@ fn is_local(url: &Url) -> bool {
             .trim_end_matches(']')
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The Tailscale address ranges: `100.64.0.0/10` and `fd7a:115c:a1e0::/48`.
+pub(crate) fn is_tailscale_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// Whether a URL's host is a Tailscale address or a name under `.ts.net`.
+fn is_tailscale(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Ok(ip) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        return is_tailscale_address(ip);
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    name.len() > ".ts.net".len() && name.ends_with(".ts.net")
+}
+
+/// Resolves names with the system, and refuses a name that resolves to any
+/// address outside Tailscale's ranges.
+struct TailscaleOnly;
+
+impl reqwest::dns::Resolve for TailscaleOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let name = name.as_str().to_owned();
+        Box::pin(async move {
+            let addresses = tokio::task::spawn_blocking(move || {
+                (name.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(Iterator::collect::<Vec<SocketAddr>>)
+            })
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)??;
+            tailscale_only(addresses)
+                .map(|a| Box::new(a.into_iter()) as reqwest::dns::Addrs)
+                .map_err(|e| e.into())
+        })
+    }
+}
+
+/// The addresses, if every one is a Tailscale address.
+fn tailscale_only(addresses: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, io::Error> {
+    if !addresses.is_empty() && addresses.iter().all(|a| is_tailscale_address(a.ip())) {
+        Ok(addresses)
+    } else {
+        Err(io::Error::other(
+            "the name does not resolve to Tailscale addresses",
+        ))
+    }
 }
 
 /// An `Authorization: Bearer` header for an API key. The header is marked
@@ -203,7 +294,13 @@ mod tests {
             assert!(!endpoint.url("/responses").contains("//responses"), "{url}");
             endpoint.client().unwrap();
         }
-        assert!(!Endpoint::parse("https://api.openai.com/v1").unwrap().local);
+        assert!(
+            !Endpoint::parse("https://api.openai.com/v1")
+                .unwrap()
+                .is_local()
+        );
+        // Tailscale is only accepted where it is allowed.
+        assert!(Endpoint::parse("http://100.101.102.103:11434").is_err());
         for url in [
             "http://api.openai.com/v1",
             "http://192.168.1.2/v1",
@@ -222,6 +319,54 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn plain_http_may_reach_the_tailscale_network_where_allowed() {
+        for url in [
+            "http://100.101.102.103:11434",
+            "http://100.64.0.1",
+            "http://100.127.255.254:11434",
+            "http://[fd7a:115c:a1e0::1]:11434",
+            "http://home-mac.tail1234.ts.net:11434",
+            "http://HOME.tail1234.TS.NET.:11434",
+            "http://127.0.0.1:11434",
+            "https://ollama.example.com",
+        ] {
+            let endpoint = Endpoint::parse_allowing(url, true).unwrap();
+            endpoint.client().unwrap();
+        }
+        assert_eq!(
+            Endpoint::parse_allowing("http://100.64.0.1", true)
+                .unwrap()
+                .plain,
+            Some(PlainHttp::Tailscale)
+        );
+        for url in [
+            "http://192.168.1.20:11434",
+            "http://10.0.0.5:11434",
+            "http://100.63.255.255:11434",
+            "http://100.128.0.1:11434",
+            "http://[fd7a:115c:a1e1::1]:11434",
+            "http://ts.net:11434",
+            "http://home.ts.net.example.com:11434",
+            "http://home.example.com:11434",
+        ] {
+            let error = Endpoint::parse_allowing(url, true).unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::InvalidRequest { reason } if reason.contains("Tailscale")),
+                "{url}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tailscale_names_must_resolve_only_to_tailscale_addresses() {
+        let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 11434);
+        assert!(tailscale_only(vec![at("100.101.102.103"), at("fd7a:115c:a1e0::5")]).is_ok());
+        assert!(tailscale_only(vec![at("100.101.102.103"), at("93.184.216.34")]).is_err());
+        assert!(tailscale_only(vec![at("192.168.1.2")]).is_err());
+        assert!(tailscale_only(Vec::new()).is_err());
     }
 
     #[test]

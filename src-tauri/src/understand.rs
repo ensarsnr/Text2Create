@@ -1100,7 +1100,7 @@ mod tests {
             .expect("the Keychain can be read")
             .expect("an OpenAI key is saved in the AI settings of the application");
         let model = std::env::var("T2C_OPENAI_MODEL").unwrap_or_else(|_| "gpt-6-luna".to_owned());
-        let registry = crate::ai_settings::providers();
+        let (registry, _) = crate::ai_settings::providers();
         let max_tokens = registry
             .provider("openai")
             .and_then(|p| p.model(&model))

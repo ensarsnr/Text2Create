@@ -621,7 +621,7 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 **Decision:**
 
 - **An `ollama` adapter** in `text2create-providers`, on the shared HTTP client (ADR-0022), without new dependencies. It speaks Ollama's native API: `POST /api/chat` with `stream: true`, whose answer is newline-delimited JSON (`message.content` pieces, and a last line with `done: true`, `done_reason`, and token counts). It sends no key. Dropping the stream drops the connection, which stops the response.
-- **Only this computer.** The default endpoint is `http://127.0.0.1:11434` (not `localhost`, which may resolve to an IPv6 address Ollama does not listen on), and the adapter refuses any endpoint that is not plain HTTP on this computer. The endpoint cannot be changed in the application yet. A refused connection reports that Ollama is not running at that address and how to start it.
+- **Only this computer.** The default endpoint is `http://127.0.0.1:11434` (not `localhost`, which may resolve to an IPv6 address Ollama does not listen on), and the adapter refuses any endpoint that is not plain HTTP on this computer. A refused connection reports that Ollama is not running at that address and how to start it. The update below lets the user move Ollama to another computer of their Tailscale network.
 - **Listed models.** A provider can be registered with a function that lists its models instead of a fixed list (`ProviderRegistration::listed`). It has no models until the user selects **Refresh models**; the application then calls `GET /api/tags` and `POST /api/show` for each model (at most 200), and stores the descriptors in the registry, replacing the previous ones. Descriptors from outside are checked (identifier length and characters, output limit within the context, no repeats, at most 500). Models whose capabilities lack `completion` (embedding models) are left out. A listed provider's adapter is created with the descriptor of the requested model, so its own capability check works as for other providers.
 - **Descriptors.** The context is the model's `<architecture>.context_length`, or 4,096 tokens if its description has none, limited to 16,384 tokens, and each request sets `num_ctx` to it: without it, Ollama uses its own default context and silently drops the start of longer prompts, and Ollama reserves memory for the whole context. The output limit is half the context, at most 8,192 tokens. Tool calling follows the `tools` capability.
 - **Structured output.** Ollama constrains the output to a JSON schema given in `format`, so its models are described as schema-constrained, and structured features can use them. That constrains the form of the answer, not its quality: local models are often less reliable, and the settings screen says so. Every answer is validated as for any provider (ADR-0020, ADR-0024), and an unusable answer changes nothing; nothing is retried automatically (ADR-0023).
@@ -641,10 +641,22 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 **Consequences:**
 
-- The main window may call `refresh_provider_models`. It only contacts the local Ollama.
+- The main window may call `refresh_provider_models`. It contacts only Ollama at its address, this computer unless the user moved it (see the update below).
 - Requests to local models cost nothing per request, but use the Mac's memory and processor; a 16,384-token context needs several gigabytes of memory for a mid-sized model.
 - Model quality varies widely. The documentation names models to try without promising results.
 - No new packages.
+
+**Update (2026-12-30): Ollama on another computer.** The user runs a model (Gemma) on a computer at home and reaches it through Tailscale, so the address of Ollama can now be changed in the AI settings (`set_ollama_endpoint`). Plain HTTP is not encrypted, and prompts contain project content, so:
+
+- **Plain HTTP** is accepted only on this computer and in the user's Tailscale network, whose traffic Tailscale encrypts (WireGuard). That means an address in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, or a name under `.ts.net`. A `.ts.net` name is used only if the system resolves it to Tailscale addresses; a resolver of the HTTP client refuses it otherwise, so plain HTTP never leaves the Tailscale network.
+- **Every other address** must use HTTPS, for example `http://192.168.1.20:11434` on a home network is refused. Redirects are still not followed, and plain HTTP goes to no proxy.
+- **Saving:** the address is not a secret and is saved in `ai-settings.json` (`ollama_endpoint`, only when it is not the default). An empty address means this computer. Changing it drops the listed models, because another computer has other models; the user lists them again. The model choice is kept.
+- **Errors:** an address that cannot be reached reports that the computer must be on and connected to Tailscale, and that Ollama must listen on the network (`OLLAMA_HOST=0.0.0.0`).
+- **Dependencies:** `text2create-providers` uses `tokio` (already a dependency of the HTTP client) to resolve names off the async threads.
+- **Alternatives considered:**
+  - Any address over plain HTTP, which would send prompts unencrypted on home and public networks.
+  - Only an SSH tunnel to this computer, which needs no change but must be started by hand every time.
+- **Not tested** against a real Ollama on another computer; the tests use local servers and unit tests of the address ranges.
 
 ## ADR-0027: Gemini adapter
 

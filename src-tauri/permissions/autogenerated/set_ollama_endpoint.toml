@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-ollama-endpoint"
+description = "Enables the set_ollama_endpoint command without any pre-configured scope."
+commands.allow = ["set_ollama_endpoint"]
+
+[[permission]]
+identifier = "deny-set-ollama-endpoint"
+description = "Denies the set_ollama_endpoint command without any pre-configured scope."
+commands.deny = ["set_ollama_endpoint"]
