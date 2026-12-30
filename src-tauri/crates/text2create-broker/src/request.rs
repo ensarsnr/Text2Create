@@ -23,6 +23,9 @@ pub struct RunRequest {
     pub impact: Impact,
     /// Whether the run needs its own approval.
     pub approval: ApprovalNeed,
+    /// How long the program may run before the broker stops it (#27). It
+    /// is part of what an approval covers.
+    pub time_limit: std::time::Duration,
     pub action: Action,
 }
 
@@ -121,6 +124,7 @@ impl RunRequest {
             "tool": self.tool.as_str(),
             "version": self.version,
             "impact": format!("{:?}", self.impact),
+            "time_limit_seconds": self.time_limit.as_secs(),
             "action": action,
         });
         value.to_string()

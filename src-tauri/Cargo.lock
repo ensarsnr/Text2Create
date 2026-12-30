@@ -3710,6 +3710,7 @@ dependencies = [
 name = "text2create-broker"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde_json",
  "sha2",
  "text2create-ir",

@@ -90,6 +90,7 @@ pub fn run() {
             execution::pause_execution,
             execution::resume_execution,
             execution::cancel_execution,
+            execution::stop_running_task,
             execution::cancel_task,
             execution::retry_task,
         ])

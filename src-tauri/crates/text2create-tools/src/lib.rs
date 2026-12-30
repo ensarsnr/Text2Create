@@ -29,7 +29,8 @@ mod registry;
 pub mod fake;
 
 pub use descriptor::{
-    Hardware, Impact, OutputKind, OutputSpec, PathScope, Performer, Permissions, ToolDescriptor,
+    Hardware, Impact, MAX_TIME_LIMIT, MIN_TIME_LIMIT, OutputKind, OutputSpec, PathScope, Performer,
+    Permissions, ToolDescriptor,
 };
 pub use invocation::{AppRun, Arg, Invocation, MAX_ARGS, Run};
 pub use params::{
