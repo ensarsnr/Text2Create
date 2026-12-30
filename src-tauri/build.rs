@@ -21,6 +21,7 @@ fn main() {
             "select_model",
             "test_provider_connection",
             "refresh_provider_models",
+            "set_ollama_endpoint",
             "run_ai_request",
             "cancel_ai_request",
             "extract_requirements",

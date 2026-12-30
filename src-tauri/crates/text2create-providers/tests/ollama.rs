@@ -467,11 +467,13 @@ fn the_connection_check_reads_the_model_description() {
 }
 
 #[test]
-fn only_endpoints_on_this_computer_are_accepted() {
+fn plain_http_is_accepted_only_on_this_computer_and_in_tailscale() {
     for endpoint in [
-        "https://ollama.example.com",
         "http://192.168.1.20:11434",
+        "http://10.0.0.2:11434",
         "http://example.com",
+        "http://home.example.com:11434",
+        "ftp://100.101.102.103",
     ] {
         assert!(
             matches!(
@@ -480,10 +482,22 @@ fn only_endpoints_on_this_computer_are_accepted() {
             ),
             "{endpoint}"
         );
+        assert!(ollama::check_endpoint(endpoint).is_err(), "{endpoint}");
     }
+    for endpoint in [
+        "http://localhost:11434",
+        "http://100.101.102.103:11434",
+        "http://home-mac.tail1234.ts.net:11434",
+        "https://ollama.example.com",
+    ] {
+        Ollama::with_endpoint(endpoint, Vec::new()).unwrap();
+    }
+    assert_eq!(
+        ollama::check_endpoint(" http://100.101.102.103:11434/ ").unwrap(),
+        "http://100.101.102.103:11434"
+    );
     assert_eq!(ollama::ENDPOINT, "http://127.0.0.1:11434");
     Ollama::new(Vec::new()).unwrap();
-    Ollama::with_endpoint("http://localhost:11434", Vec::new()).unwrap();
 }
 
 #[test]

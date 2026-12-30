@@ -332,6 +332,8 @@ export interface ProviderInfo {
   key_stored: boolean;
   lists_models: boolean;
   models: ModelInfo[];
+  /** The provider's address, if it can be changed (Ollama). */
+  endpoint: string | null;
 }
 
 export interface ModelChoice {
@@ -384,6 +386,15 @@ export function testProviderConnection(provider: string): Promise<ConnectionTest
  */
 export function refreshProviderModels(provider: string): Promise<AiSettings> {
   return invoke<AiSettings>("refresh_provider_models", { provider });
+}
+
+/**
+ * Changes the address of Ollama, for example to a computer at home in the
+ * user's Tailscale network; an empty address means this Mac. Plain HTTP is
+ * accepted only on this Mac and in Tailscale; other addresses need HTTPS.
+ */
+export function setOllamaEndpoint(endpoint: string): Promise<AiSettings> {
+  return invoke<AiSettings>("set_ollama_endpoint", { endpoint });
 }
 
 // AI requests (ADR-0023). The core answers with the model chosen in the AI

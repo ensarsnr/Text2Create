@@ -21,6 +21,10 @@ futures-util = { version = "0.3.34", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Resolves `.ts.net` names off the async threads, so that plain HTTP to
+# Ollama is checked to stay in the Tailscale network (ADR-0026). Already a
+# dependency of the HTTP client.
+tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 
 [features]
 # A local HTTP server with scripted responses, for tests of callers.

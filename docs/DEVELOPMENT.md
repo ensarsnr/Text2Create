@@ -157,6 +157,12 @@ The automated tests of the Ollama adapter ([ADR-0026](DECISIONS.md#adr-0026-olla
 7. Restart the application: the chosen model is still chosen and can be used without refreshing. Remove the model with `ollama rm <model>` and select **Refresh models**: the model is no longer chosen.
 8. Record the Ollama version (`ollama --version`), the model, and the results in the pull request.
 
+To test Ollama on another computer of your Tailscale network:
+
+1. On that computer, let Ollama listen on the network: set `OLLAMA_HOST=0.0.0.0` (on macOS, `launchctl setenv OLLAMA_HOST 0.0.0.0`; on Windows or Linux, an environment variable) and restart Ollama. Find its Tailscale address with `tailscale ip -4`.
+2. In **AI settings**, choose **Ollama**, enter `http://<that address>:11434` as the address, and select **Save address**. Then **Refresh models** lists the models installed there.
+3. Check that `http://192.168.x.x:11434` (an address of the home network) is refused, and that the connection test reports how to reach the computer when Tailscale is off.
+
 ## Evaluating Requirement Extraction and Clarification
 
 The automated tests of requirement extraction and clarification ([ADR-0024](DECISIONS.md#adr-0024-requirement-extraction-and-the-understand-crate), [ADR-0025](DECISIONS.md#adr-0025-clarification-questions)) use hand-written answers. After changes to the prompt (`src-tauri/crates/text2create-understand/prompts/`), the schema, or the validation, or when a new model is added, evaluate the real model by hand. This sends one request per committed example in `src-tauri/crates/text2create-understand/fixtures/requirements/`, and one more for each example with open questions, which OpenAI bills.

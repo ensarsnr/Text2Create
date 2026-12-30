@@ -3,7 +3,8 @@
 // Keychain; this screen never receives it back and does not store it. The
 // connection test (#18) runs in the core with the stored key. A local
 // provider such as Ollama (#19) needs no key; its models are the ones the
-// user installed, listed when the user asks.
+// user installed, listed when the user asks. Ollama can also run on another
+// computer of the user's Tailscale network (ADR-0026).
 
 import { useEffect, useState } from "react";
 import {
@@ -13,6 +14,7 @@ import {
   removeProviderKey,
   saveProviderKey,
   selectModel,
+  setOllamaEndpoint,
   testProviderConnection,
   type AiSettings,
   type ModelInfo,
@@ -99,7 +101,7 @@ export function AiSettingsScreen({ onBack }: Props) {
               {provider.needs_key ? (
                 <ProviderKey key={provider.id} provider={provider} onChanged={setSettings} />
               ) : (
-                <LocalProvider key={provider.id} provider={provider} />
+                <LocalProvider key={provider.id} provider={provider} onChanged={setSettings} />
               )}
             </section>
             <ModelPanel
@@ -263,10 +265,43 @@ function ProviderKey({
   );
 }
 
-function LocalProvider({ provider }: { provider: ProviderInfo }) {
+/** Ollama's address when it runs on this Mac. */
+const LOCAL_ENDPOINT = "http://127.0.0.1:11434";
+
+function LocalProvider({
+  provider,
+  onChanged,
+}: {
+  provider: ProviderInfo;
+  onChanged: (settings: AiSettings) => void;
+}) {
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  const [address, setAddress] = useState(provider.endpoint ?? "");
+  const [saving, setSaving] = useState(false);
+  const remote = provider.endpoint !== null && provider.endpoint !== LOCAL_ENDPOINT;
+
+  async function saveAddress(value: string) {
+    setSaving(true);
+    setError(null);
+    setDone(null);
+    try {
+      const result = await setOllamaEndpoint(value);
+      const saved = result.providers.find((p) => p.id === provider.id)?.endpoint ?? "";
+      setAddress(saved);
+      onChanged(result);
+      setDone(
+        saved === provider.endpoint
+          ? "The address did not change."
+          : `${provider.name} is now used at ${saved}. Refresh the models to see the ones installed there.`,
+      );
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function test() {
     setTesting(true);
@@ -285,13 +320,57 @@ function LocalProvider({ provider }: { provider: ProviderInfo }) {
   return (
     <>
       <p>
-        <span className="tag">Runs on this Mac · No API key needed</span>
+        <span className="tag">
+          {remote ? "Runs on another computer" : "Runs on this Mac"} · No API key needed
+        </span>
       </p>
       <p className="muted small">
-        {provider.name} runs models on this Mac, so projects are not sent to a cloud provider.
+        {remote
+          ? `${provider.name} runs models on the computer at the address below, so projects are sent there and not to a cloud provider.`
+          : `${provider.name} runs models on this Mac, so projects are not sent to a cloud provider.`}{" "}
         Install {provider.name} and a model yourself, for example with{" "}
-        <code>ollama pull llama3.2</code>, and keep {provider.name} running while you use it.
+        <code>ollama pull gemma3</code>, and keep {provider.name} running while you use it.
       </p>
+      {provider.endpoint !== null && (
+        <form
+          className="field"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void saveAddress(address);
+          }}
+        >
+          <label htmlFor="ollama-endpoint">Address of {provider.name}</label>
+          <div className="inline-field">
+            <input
+              id="ollama-endpoint"
+              type="url"
+              value={address}
+              placeholder={LOCAL_ENDPOINT}
+              spellCheck={false}
+              autoComplete="off"
+              onChange={(event) => setAddress(event.currentTarget.value)}
+              disabled={saving}
+            />
+            <button type="submit" disabled={saving || address.trim() === provider.endpoint}>
+              {saving ? "Saving…" : "Save address"}
+            </button>
+            {remote && (
+              <button type="button" onClick={() => void saveAddress("")} disabled={saving}>
+                Use this Mac
+              </button>
+            )}
+          </div>
+          <p className="muted small">
+            To use a computer in your Tailscale network, enter its Tailscale address, such as{" "}
+            <code>http://100.101.102.103:11434</code> or{" "}
+            <code>http://home-pc.your-tailnet.ts.net:11434</code>. On that computer, let{" "}
+            {provider.name} listen on the network by setting <code>OLLAMA_HOST=0.0.0.0</code>{" "}
+            and restarting it. Plain <code>http://</code> is accepted only for this Mac and for
+            Tailscale, whose traffic is encrypted; any other address must use{" "}
+            <code>https://</code>.
+          </p>
+        </form>
+      )}
       <p className="muted small">
         Local models follow the requested answer format, but their answers are often less
         reliable than those of cloud models, and small models often miss details. Every answer is

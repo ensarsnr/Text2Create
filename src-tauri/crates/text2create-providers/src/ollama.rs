@@ -37,6 +37,17 @@ use crate::http::{self, Endpoint};
 /// Ollama does not listen on.
 pub const ENDPOINT: &str = "http://127.0.0.1:11434";
 
+/// Checks an address for Ollama and returns it without a trailing slash.
+/// Plain HTTP is accepted on this computer and in the user's Tailscale
+/// network, whose traffic Tailscale encrypts: an address in `100.64.0.0/10`
+/// or `fd7a:115c:a1e0::/48`, or a name under `.ts.net` that resolves only to
+/// such addresses (ADR-0026). Any other address must use HTTPS.
+pub fn check_endpoint(endpoint: &str) -> Result<String, ProviderError> {
+    Ok(Endpoint::parse_allowing(endpoint.trim(), true)?
+        .base()
+        .to_owned())
+}
+
 /// The time limit of one request for the list of models, a model's
 /// description, or a connection test. Ollama answers these from disk.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -94,18 +105,12 @@ impl Ollama {
         Self::with_endpoint(ENDPOINT, models)
     }
 
-    /// An adapter for Ollama at another address, which must be plain HTTP on
-    /// this computer (`localhost`, `127.0.0.1`, or `::1`).
+    /// An adapter for Ollama at another address ([`check_endpoint`]).
     pub fn with_endpoint(
         endpoint: &str,
         models: Vec<ModelDescriptor>,
     ) -> Result<Self, ProviderError> {
-        let endpoint = Endpoint::parse(endpoint)?;
-        if !endpoint.is_local() {
-            return Err(ProviderError::InvalidRequest {
-                reason: "the Ollama endpoint must be on this computer".to_owned(),
-            });
-        }
+        let endpoint = Endpoint::parse_allowing(endpoint, true)?;
         Ok(Self {
             client: endpoint.client()?,
             endpoint,
@@ -354,13 +359,21 @@ fn unexpected_response(endpoint: &Endpoint) -> ProviderError {
 }
 
 fn not_running(endpoint: &Endpoint) -> ProviderError {
-    ProviderError::Unavailable {
-        reason: format!(
+    let reason = if endpoint.is_local() {
+        format!(
             "Ollama is not running at {}; start the Ollama app or run `ollama serve`, then try \
              again",
             endpoint.base()
-        ),
-    }
+        )
+    } else {
+        format!(
+            "Ollama could not be reached at {}; check that the computer is on and connected to \
+             Tailscale, and that Ollama listens on the network (`OLLAMA_HOST=0.0.0.0`), then try \
+             again",
+            endpoint.base()
+        )
+    };
+    ProviderError::Unavailable { reason }
 }
 
 /// Where a streamed response is.

@@ -19,11 +19,15 @@
 //!
 //! Gemini (#83, ADR-0027) lists its models in the same way, with the key
 //! from the Keychain, because its model names change often.
+//!
+//! Ollama's address can be changed, for example to a computer at home in
+//! the user's Tailscale network ([`AiSettingsService::set_ollama_endpoint`],
+//! ADR-0026). It is not a secret and is saved with the model choice.
 
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use text2create_ai::service::{
@@ -43,22 +47,37 @@ pub const SETTINGS_FILE: &str = "ai-settings.json";
 /// The version of [`SETTINGS_FILE`].
 const SETTINGS_VERSION: u32 = 1;
 
+/// The address of Ollama that its adapters use, shared by the registry and
+/// the settings, which change it.
+pub type OllamaEndpoint = Arc<RwLock<String>>;
+
 /// The providers the application supports, with the models and adapters of
 /// their adapter crates (ADR-0020, ADR-0022). Their identifiers are used in
-/// commands and as the Keychain accounts.
-pub fn providers() -> Registry {
-    providers_at(Endpoints {
+/// commands and as the Keychain accounts. Ollama is at the returned address,
+/// its default until the settings change it.
+pub fn providers() -> (Registry, OllamaEndpoint) {
+    let ollama = OllamaEndpoint::new(RwLock::new(ollama::ENDPOINT.to_owned()));
+    let registry = providers_at(Endpoints {
         openai: openai::ENDPOINT,
         gemini: gemini::ENDPOINT,
-        ollama: ollama::ENDPOINT,
-    })
+        ollama: ollama.clone(),
+    });
+    (registry, ollama)
 }
 
 /// The endpoints of the providers; tests use local servers.
 struct Endpoints<'a> {
     openai: &'a str,
     gemini: &'a str,
-    ollama: &'a str,
+    ollama: OllamaEndpoint,
+}
+
+/// The address in `endpoint` now.
+fn current(endpoint: &OllamaEndpoint) -> String {
+    endpoint
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn providers_at(endpoints: Endpoints<'_>) -> Registry {
@@ -110,25 +129,25 @@ fn providers_at(endpoints: Endpoints<'_>) -> Registry {
         ))
     });
     let (list_at, connect_at, check_at) = (
-        ollama_endpoint.to_owned(),
-        ollama_endpoint.to_owned(),
-        ollama_endpoint.to_owned(),
+        ollama_endpoint.clone(),
+        ollama_endpoint.clone(),
+        ollama_endpoint,
     );
     let ollama = ProviderRegistration::listed(
         "ollama",
         "Ollama",
         KeyRequirement::None,
         move |_| {
-            let adapter = Ollama::with_endpoint(&list_at, Vec::new())?;
+            let adapter = Ollama::with_endpoint(&current(&list_at), Vec::new())?;
             Ok(Box::pin(async move { adapter.list_models().await }))
         },
         move |_, model| {
-            let adapter = Ollama::with_endpoint(&connect_at, vec![model.clone()])?;
+            let adapter = Ollama::with_endpoint(&current(&connect_at), vec![model.clone()])?;
             Ok(Box::new(adapter))
         },
     )
     .with_connection_check(move |_, model| {
-        let adapter = Ollama::with_endpoint(&check_at, Vec::new())?;
+        let adapter = Ollama::with_endpoint(&current(&check_at), Vec::new())?;
         let model = model.to_owned();
         Ok(Box::pin(
             async move { adapter.check_connection(&model).await },
@@ -165,6 +184,8 @@ pub struct ProviderView {
     /// ([`refresh_provider_models`]) instead of being fixed.
     pub lists_models: bool,
     pub models: Vec<ModelView>,
+    /// The provider's address, if the user can change it (Ollama).
+    pub endpoint: Option<String>,
 }
 
 /// A model descriptor for the frontend.
@@ -271,6 +292,9 @@ struct SettingsFile {
     /// models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<SavedModel>,
+    /// Ollama's address, if it is not the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ollama_endpoint: Option<String>,
 }
 
 /// Provider keys and the model choice.
@@ -278,6 +302,8 @@ pub struct AiSettingsService {
     store: Box<dyn SecretStore>,
     directory: PathBuf,
     providers: Registry,
+    /// Ollama's address, if the providers use one that can change.
+    ollama: Option<OllamaEndpoint>,
 }
 
 /// Why an AI request could not be prepared.
@@ -305,6 +331,7 @@ impl AiSettingsService {
             store,
             directory,
             providers,
+            ollama: None,
         };
         if let Some(SettingsFile {
             selected: Some(choice),
@@ -319,6 +346,63 @@ impl AiSettingsService {
                 .set_models(&choice.provider, vec![descriptor]);
         }
         service
+    }
+
+    /// The service, with Ollama's address in `endpoint`: the saved address,
+    /// if there is a valid one, is set there, and
+    /// [`AiSettingsService::set_ollama_endpoint`] changes it.
+    pub fn with_ollama_endpoint(mut self, endpoint: OllamaEndpoint) -> Self {
+        if let Some(saved) = self
+            .read_settings()
+            .and_then(|f| f.ollama_endpoint)
+            .and_then(|e| ollama::check_endpoint(&e).ok())
+        {
+            *endpoint
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = saved;
+        }
+        self.ollama = Some(endpoint);
+        self
+    }
+
+    /// Changes Ollama's address and saves it; an empty address means the
+    /// default, this computer. Plain HTTP is accepted only on this computer
+    /// and in the user's Tailscale network; any other address must use
+    /// HTTPS (ADR-0026). The models listed at the old address are dropped,
+    /// because another computer has other models: they are listed again
+    /// when the user asks.
+    pub fn set_ollama_endpoint(&mut self, endpoint: &str) -> Result<AiSettingsView, String> {
+        let shared = self
+            .ollama
+            .clone()
+            .ok_or("The address of Ollama cannot be changed.")?;
+        let endpoint = match endpoint.trim() {
+            "" => ollama::ENDPOINT.to_owned(),
+            address => ollama::check_endpoint(address)
+                .map_err(|e| format!("This address cannot be used: {e}."))?,
+        };
+        if endpoint == current(&shared) {
+            return self.view();
+        }
+        let mut file = self.read_settings().unwrap_or(SettingsFile {
+            version: SETTINGS_VERSION,
+            selected: None,
+            model: None,
+            ollama_endpoint: None,
+        });
+        file.ollama_endpoint = (endpoint != ollama::ENDPOINT).then(|| endpoint.clone());
+        self.write_settings(&file)
+            .map_err(|e| format!("The address could not be saved ({e})."))?;
+        *shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoint;
+        self.providers.set_models("ollama", Vec::new());
+        self.view()
+    }
+
+    /// The saved address of Ollama, kept when the model choice is saved.
+    fn saved_ollama_endpoint(&self) -> Option<String> {
+        self.read_settings()?.ollama_endpoint
     }
 
     /// The providers, whether a key is stored for each, and the chosen
@@ -338,6 +422,11 @@ impl AiSettingsService {
                 key_stored,
                 lists_models: provider.lists_models(),
                 models: provider.models().iter().map(ModelView::from).collect(),
+                endpoint: self
+                    .ollama
+                    .as_ref()
+                    .filter(|_| provider.id() == "ollama")
+                    .map(current),
             });
         }
         let selected = self.view_choice();
@@ -383,6 +472,7 @@ impl AiSettingsService {
                 model: model.id.clone(),
             }),
             model: provider.lists_models().then(|| SavedModel::from(model)),
+            ollama_endpoint: self.saved_ollama_endpoint(),
         };
         self.write_settings(&file)
             .map_err(|e| format!("The model choice could not be saved ({e})."))?;
@@ -492,6 +582,7 @@ impl AiSettingsService {
                 version: SETTINGS_VERSION,
                 selected: Some(choice),
                 model: Some(saved),
+                ollama_endpoint: self.saved_ollama_endpoint(),
             };
             self.write_settings(&file)
                 .map_err(|e| format!("The model choice could not be saved ({e})."))?;
@@ -624,6 +715,17 @@ pub fn select_model(
     lock(&state)?.select_model(&provider, &model)
 }
 
+/// Changes the address of Ollama; an empty address means this computer.
+/// Plain HTTP is accepted only on this computer and in the user's Tailscale
+/// network.
+#[tauri::command]
+pub fn set_ollama_endpoint(
+    state: tauri::State<'_, AiSettingsState>,
+    endpoint: String,
+) -> Result<AiSettingsView, String> {
+    lock(&state)?.set_ollama_endpoint(&endpoint)
+}
+
 /// Lists the models that a provider offers now, such as the models installed
 /// in Ollama, and returns the settings with them. The settings are not
 /// locked while the provider answers.
@@ -676,6 +778,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A shared Ollama address.
+    fn shared(endpoint: &str) -> OllamaEndpoint {
+        OllamaEndpoint::new(RwLock::new(endpoint.to_owned()))
     }
 
     fn model(id: &str) -> ModelDescriptor {
@@ -866,7 +973,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_application_lists_openai_gemini_and_ollama() {
-        let registry = providers();
+        let (registry, _) = providers();
         let providers = registry.providers();
         assert_eq!(providers.len(), 3);
         assert_eq!(
@@ -913,7 +1020,7 @@ pub(crate) mod tests {
         let mut providers = providers_at(Endpoints {
             openai: server.url(),
             gemini: &gemini,
-            ollama: &ollama,
+            ollama: shared(&ollama),
         });
         providers
             .register(ProviderRegistration::new(
@@ -1261,12 +1368,14 @@ mod ollama_tests {
     fn service_at(dir: &TempDir, endpoint: &str) -> (AiSettingsService, MemoryStore) {
         let store = MemoryStore::default();
         let (openai, gemini) = (closed_port(), closed_port());
+        let ollama = OllamaEndpoint::new(RwLock::new(endpoint.to_owned()));
         let providers = providers_at(Endpoints {
             openai: &openai,
             gemini: &gemini,
-            ollama: endpoint,
+            ollama: ollama.clone(),
         });
-        let service = AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers);
+        let service = AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers)
+            .with_ollama_endpoint(ollama);
         (service, store)
     }
 
@@ -1301,6 +1410,88 @@ mod ollama_tests {
 
     fn model_ids(view: &AiSettingsView) -> Vec<&str> {
         ollama(view).models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn ollama_can_be_moved_to_a_computer_in_the_tailscale_network() {
+        let dir = TempDir::new("ollama-address");
+        let first = TestServer::start(vec![tags(&["llama3.2:latest"]), show(4_096)]);
+        let home = TestServer::start(vec![tags(&["gemma3:12b"]), show(8_192)]);
+        let (mut service, _) = service_at(&dir, first.url());
+        assert_eq!(
+            ollama(&service.view().unwrap()).endpoint.as_deref(),
+            Some(first.url())
+        );
+        refresh(&mut service).unwrap();
+        service.select_model("ollama", "llama3.2:latest").unwrap();
+
+        // Addresses that would send prompts unencrypted are refused, and
+        // nothing changes.
+        for address in [
+            "http://192.168.1.20:11434",
+            "http://example.com",
+            "ftp://100.64.0.1",
+        ] {
+            let error = service.set_ollama_endpoint(address).unwrap_err();
+            assert!(error.starts_with("This address cannot be used:"), "{error}");
+        }
+        assert_eq!(model_ids(&service.view().unwrap()), ["llama3.2:latest"]);
+
+        // A Tailscale address is saved; the models of the old address are
+        // dropped until they are listed again.
+        let view = service
+            .set_ollama_endpoint(" http://100.101.102.103:11434/ ")
+            .unwrap();
+        assert_eq!(
+            ollama(&view).endpoint.as_deref(),
+            Some("http://100.101.102.103:11434")
+        );
+        assert!(model_ids(&view).is_empty());
+        let file: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(file["ollama_endpoint"], "http://100.101.102.103:11434");
+        // The model choice is kept in the file.
+        assert_eq!(file["selected"]["model"], "llama3.2:latest");
+
+        // Requests go to the new address (here a local test server).
+        service.set_ollama_endpoint(home.url()).unwrap();
+        let view = refresh(&mut service).unwrap();
+        assert_eq!(model_ids(&view), ["gemma3:12b"]);
+        let view = service.select_model("ollama", "gemma3:12b").unwrap();
+        assert_eq!(view.selected.unwrap().model, "gemma3:12b");
+        assert_eq!(home.requests().len(), 2);
+        assert_eq!(first.requests().len(), 2);
+
+        // The address is kept after a restart, also when the choice is saved.
+        let file: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(file["ollama_endpoint"], home.url());
+        let (mut restarted, _) = service_at(&dir, ollama::ENDPOINT);
+        let view = restarted.view().unwrap();
+        assert_eq!(ollama(&view).endpoint.as_deref(), Some(home.url()));
+        assert_eq!(model_ids(&view), ["gemma3:12b"]);
+
+        // An empty address goes back to this computer and is not saved.
+        let view = restarted.set_ollama_endpoint("  ").unwrap();
+        assert_eq!(ollama(&view).endpoint.as_deref(), Some(ollama::ENDPOINT));
+        let file: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert!(file.get("ollama_endpoint").is_none(), "{file}");
+    }
+
+    #[test]
+    fn other_providers_have_no_address_to_change() {
+        let dir = TempDir::new("ollama-address-view");
+        let (service, _) = service_at(&dir, ollama::ENDPOINT);
+        let view = service.view().unwrap();
+        for provider in &view.providers {
+            assert_eq!(
+                provider.endpoint.is_some(),
+                provider.id == "ollama",
+                "{}",
+                provider.id
+            );
+        }
     }
 
     #[test]
@@ -1560,7 +1751,7 @@ mod gemini_tests {
         let providers = providers_at(Endpoints {
             openai: &openai,
             gemini: endpoint,
-            ollama: &ollama,
+            ollama: OllamaEndpoint::new(RwLock::new(ollama.clone())),
         });
         AiSettingsService::new(Box::new(store.clone()), dir.0.clone(), providers)
     }
