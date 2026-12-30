@@ -195,7 +195,12 @@ impl Registry {
                 id: id.clone(),
                 error,
             })?;
-        if let Some(reason) = undeclared(&run, descriptor.performer, &descriptor.permissions) {
+        if let Some(reason) = undeclared(
+            &run,
+            descriptor.performer,
+            &descriptor.permissions,
+            &descriptor.outputs,
+        ) {
             return Err(PrepareError::Undeclared {
                 id: id.clone(),
                 reason,

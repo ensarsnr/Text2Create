@@ -2,9 +2,9 @@
 //! the application, and the files, hosts, and hardware it uses. Nothing here
 //! runs anything.
 
-use text2create_ir::scalar::ProjectPath;
+use text2create_ir::scalar::{Kind, ProjectPath};
 
-use crate::descriptor::{Hardware, Performer, Permissions, valid_host};
+use crate::descriptor::{Hardware, OutputKind, OutputSpec, Performer, Permissions, valid_host};
 use crate::params::MAX_TEXT_BYTES;
 
 /// The most arguments of one invocation.
@@ -29,6 +29,10 @@ pub struct Invocation {
     pub network: Vec<String>,
     /// Hardware the run uses.
     pub hardware: Vec<Hardware>,
+    /// Files the run writes that become artifacts of these kinds when it
+    /// succeeds, with the tool and the task run as their source. Each is
+    /// one of `writes`, and its kind is an artifact output of the tool.
+    pub artifacts: Vec<(ProjectPath, Kind)>,
 }
 
 impl Invocation {
@@ -41,6 +45,7 @@ impl Invocation {
             writes: Vec::new(),
             network: Vec::new(),
             hardware: Vec::new(),
+            artifacts: Vec::new(),
         }
     }
 }
@@ -94,10 +99,11 @@ pub(crate) fn undeclared(
     run: &Run,
     performer: Performer,
     permissions: &Permissions,
+    outputs: &[OutputSpec],
 ) -> Option<String> {
     match (run, performer) {
         (Run::Program(invocation), Performer::Program) => {
-            undeclared_invocation(invocation, permissions)
+            undeclared_invocation(invocation, permissions, outputs)
         }
         (Run::Application(run), Performer::Application) => {
             if run.ai_model && !permissions.ai_model {
@@ -134,7 +140,11 @@ fn undeclared_files(
         .map(|path| format!("it writes `{}`, which is not declared", path.as_str()))
 }
 
-fn undeclared_invocation(invocation: &Invocation, permissions: &Permissions) -> Option<String> {
+fn undeclared_invocation(
+    invocation: &Invocation,
+    permissions: &Permissions,
+    outputs: &[OutputSpec],
+) -> Option<String> {
     if !permissions.executables.contains(&invocation.executable) {
         return Some(format!(
             "it runs `{}`, which is not declared",
@@ -178,6 +188,24 @@ fn undeclared_invocation(invocation: &Invocation, permissions: &Permissions) -> 
         .find(|h| !permissions.hardware.contains(h))
     {
         return Some(format!("it uses {hardware:?}, which is not declared"));
+    }
+    for (path, kind) in &invocation.artifacts {
+        if !invocation.writes.contains(path) {
+            return Some(format!(
+                "it keeps `{}` as an artifact, but does not write it",
+                path.as_str()
+            ));
+        }
+        let declared = outputs
+            .iter()
+            .any(|o| matches!(&o.kind, OutputKind::Artifact { kind: k } if k == kind));
+        if !declared {
+            return Some(format!(
+                "it keeps `{}` as a `{}` artifact, which is not a declared output",
+                path.as_str(),
+                kind.as_str()
+            ));
+        }
     }
     None
 }

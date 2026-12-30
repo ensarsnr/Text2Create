@@ -280,6 +280,7 @@ impl<'a> Broker<'a> {
                     writes: invocation.writes,
                     network: invocation.network,
                     hardware: invocation.hardware,
+                    artifacts: invocation.artifacts,
                 })
             }
         };

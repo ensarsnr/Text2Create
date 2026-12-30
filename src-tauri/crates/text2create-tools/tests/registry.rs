@@ -465,6 +465,7 @@ fn runs_beyond_the_declared_permissions_are_refused() {
         let mut run = Invocation::new("arduino-cli");
         run.reads = vec![path("firmware/fan.ino")];
         run.writes = vec![path("build/out")];
+        run.artifacts = vec![(path("build/out"), kind("test.firmware"))];
         run
     };
     preparing(ok()).prepare(&id, None, &valid()).unwrap();
@@ -506,6 +507,15 @@ fn runs_beyond_the_declared_permissions_are_refused() {
         (
             Box::new(|r| r.args = vec![Arg::Text("x".to_owned()); 1025]),
             "more than 1024 arguments",
+        ),
+        // Artifacts are written files of declared output kinds.
+        (
+            Box::new(|r| r.artifacts = vec![(path("build/other"), kind("test.firmware"))]),
+            "it keeps `build/other` as an artifact, but does not write it",
+        ),
+        (
+            Box::new(|r| r.artifacts = vec![(path("build/out"), kind("test.sketch"))]),
+            "it keeps `build/out` as a `test.sketch` artifact, which is not a declared output",
         ),
     ];
     for (change, expected) in cases {

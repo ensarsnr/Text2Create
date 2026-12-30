@@ -20,7 +20,10 @@
 //!   consequential one waits for the user's approval first, like any other
 //!   run.
 //! - Any other run is recorded as running before the broker starts the
-//!   program, and as succeeded or failed after it ended.
+//!   program, and as succeeded or failed after it ended. When it succeeded,
+//!   the files it declares as artifacts are recorded with the tool and the
+//!   task run as their source; a file that is missing or cannot be
+//!   recorded fails the task.
 //!
 //! The orchestrator never runs a tool itself: every program runs through the
 //! broker, which checks the plan, the declaration, the program, the files,
@@ -42,11 +45,13 @@ use text2create_broker::{
     Action, Approval, ApprovalDecision, ApprovalNeed, Broker, BrokerError, ProgramOutput,
     ProjectAudit, RunRequest, Stopped,
 };
-use text2create_ir::ids::TaskId;
-use text2create_ir::model::Plan;
-use text2create_ir::source::{Clock, IdGenerator};
+use text2create_ir::ids::{RecordRef, TaskId, TaskRunId};
+use text2create_ir::model::{InputRef, Plan};
+use text2create_ir::scalar::Text;
+use text2create_ir::source::{Clock, IdGenerator, Source};
 use text2create_store::{
-    Execution, ExecutionId, ExecutionState, OpenProject, StoreError, TaskRun, TaskState, Transition,
+    ArtifactError, Execution, ExecutionId, ExecutionState, OpenProject, StoreError, TaskRun,
+    TaskState, Transition,
 };
 
 /// The reason of a task whose approval the user rejected.
@@ -120,6 +125,7 @@ impl<'a> Orchestrator<'a> {
         project: &mut OpenProject,
         execution: ExecutionId,
         clock: &mut dyn Clock,
+        ids: &mut dyn IdGenerator,
     ) -> Result<Step, OrchestratorError> {
         let current = project.execution(execution)?;
         if current.state == ExecutionState::Finished {
@@ -148,7 +154,7 @@ impl<'a> Orchestrator<'a> {
         for run in ready(&current, &plan) {
             match &run.state {
                 TaskState::Pending => {
-                    return self.start(project, &current, &plan, run.task, clock);
+                    return self.start(project, &current, &plan, run.task, clock, ids);
                 }
                 TaskState::WaitingForApproval { request } => {
                     let now = clock.now();
@@ -161,6 +167,7 @@ impl<'a> Orchestrator<'a> {
                                 run.task,
                                 Approval::from(&record),
                                 clock,
+                                ids,
                             );
                         }
                         None => waiting.push(run.task),
@@ -200,6 +207,7 @@ impl<'a> Orchestrator<'a> {
         plan: &Plan,
         task: TaskId,
         clock: &mut dyn Clock,
+        ids: &mut dyn IdGenerator,
     ) -> Result<Step, OrchestratorError> {
         let prepared = {
             let mut audit = ProjectAudit {
@@ -224,10 +232,12 @@ impl<'a> Orchestrator<'a> {
             )?;
             return Ok(Step::NeedsApproval { task, request });
         }
-        self.run(project, execution.id, task, &request, None, clock)
+        self.run(project, execution.id, task, &request, None, clock, ids)
     }
 
     /// Acts on the user's decision about the waiting task `task`.
+    // The clock and the ID generator are passed as the store takes them.
+    #[allow(clippy::too_many_arguments)]
     fn decided(
         &self,
         project: &mut OpenProject,
@@ -236,6 +246,7 @@ impl<'a> Orchestrator<'a> {
         task: TaskId,
         approval: Approval,
         clock: &mut dyn Clock,
+        ids: &mut dyn IdGenerator,
     ) -> Result<Step, OrchestratorError> {
         // The task is prepared again: the plan, the tool, the program, or
         // the files may have changed since the user saw the request.
@@ -290,11 +301,14 @@ impl<'a> Orchestrator<'a> {
             &request,
             Some(&approval),
             clock,
+            ids,
         )
     }
 
     /// Records the task as running, runs its request through the broker,
     /// and records how it ended.
+    // The clock and the ID generator are passed as the store takes them.
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         project: &mut OpenProject,
@@ -303,8 +317,9 @@ impl<'a> Orchestrator<'a> {
         request: &RunRequest,
         approval: Option<&Approval>,
         clock: &mut dyn Clock,
+        ids: &mut dyn IdGenerator,
     ) -> Result<Step, OrchestratorError> {
-        project.transition_task(
+        let started = project.transition_task(
             execution,
             task,
             Transition::Start {
@@ -328,8 +343,11 @@ impl<'a> Orchestrator<'a> {
         };
         match result {
             Ok(output) if output.succeeded() => {
-                let run =
-                    project.transition_task(execution, task, Transition::Succeed, &clock.now())?;
+                let transition = match record_outputs(project, request, started.id, clock, ids) {
+                    Ok(()) => Transition::Succeed,
+                    Err(reason) => Transition::Fail { reason },
+                };
+                let run = project.transition_task(execution, task, transition, &clock.now())?;
                 Ok(ran(run, Some(output)))
             }
             Ok(output) => {
@@ -483,6 +501,58 @@ fn ready<'e>(execution: &'e Execution, plan: &Plan) -> impl Iterator<Item = &'e 
         .tasks
         .iter()
         .filter(move |t| ready.contains(&t.task))
+}
+
+/// Records the files that the succeeded program run `request` declares as
+/// artifacts, with the tool and the task run `run` as their source. Returns
+/// the reason for the user if one cannot be recorded.
+fn record_outputs(
+    project: &mut OpenProject,
+    request: &RunRequest,
+    run: TaskRunId,
+    clock: &mut dyn Clock,
+    ids: &mut dyn IdGenerator,
+) -> Result<(), String> {
+    let Action::Program(program) = &request.action else {
+        return Ok(());
+    };
+    if program.artifacts.is_empty() {
+        return Ok(());
+    }
+    let name = Text::<64>::try_from(request.tool.as_str().to_owned())
+        .map_err(|_| "The tool's name cannot be recorded.".to_owned())?;
+    let version = Text::<64>::try_from(request.version.to_string()).expect("a short number");
+    let source = Source::tool_task_run(name, version, request.task, run);
+    // The run read these files; they are its inputs where the project
+    // records them.
+    let inputs: Vec<InputRef> = program
+        .reads
+        .iter()
+        .filter_map(|path| {
+            let artifact = project
+                .project()
+                .document()
+                .artifacts
+                .iter()
+                .find(|a| &a.path == path)?;
+            Some(InputRef {
+                record: RecordRef::Artifact(artifact.id),
+                rev: Some(artifact.provenance.rev),
+                digest: artifact.content.as_ref().map(|c| c.digest.clone()),
+            })
+        })
+        .collect();
+    for (path, kind) in &program.artifacts {
+        project
+            .record_output(&source, path, kind.clone(), inputs.clone(), clock, ids)
+            .map_err(|error| match error {
+                StoreError::Artifact(ArtifactError::Missing { .. }) => {
+                    format!("The program ended without writing `{}`.", path.as_str())
+                }
+                error => format!("`{}` was not recorded: {error}", path.as_str()),
+            })?;
+    }
+    Ok(())
 }
 
 fn ran(run: TaskRun, output: Option<ProgramOutput>) -> Step {

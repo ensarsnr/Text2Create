@@ -74,6 +74,9 @@ pub struct ProgramRun {
     pub writes: Vec<ProjectPath>,
     pub network: Vec<String>,
     pub hardware: Vec<Hardware>,
+    /// Written files that become artifacts of these kinds when the run
+    /// succeeds.
+    pub artifacts: Vec<(ProjectPath, Kind)>,
 }
 
 impl RunRequest {
@@ -111,6 +114,10 @@ impl RunRequest {
                 "writes": paths(&run.writes),
                 "network": run.network,
                 "hardware": run.hardware.iter().map(|h| format!("{h:?}")).collect::<Vec<_>>(),
+                "artifacts": run.artifacts.iter().map(|(path, kind)| json!({
+                    "path": path.as_str(),
+                    "kind": kind.as_str(),
+                })).collect::<Vec<_>>(),
             }),
             Action::Application(run) => json!({
                 "reads": paths(&run.reads),
