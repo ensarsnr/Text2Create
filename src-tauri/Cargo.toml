@@ -33,6 +33,8 @@ text2create-ai = { path = "crates/text2create-ai" }
 text2create-providers = { path = "crates/text2create-providers" }
 text2create-understand = { path = "crates/text2create-understand" }
 text2create-tools = { path = "crates/text2create-tools" }
+text2create-broker = { path = "crates/text2create-broker" }
+text2create-orchestrator = { path = "crates/text2create-orchestrator" }
 
 # Provider API keys in the macOS Keychain (ADR-0021). Default features (TLS
 # options) are not needed; the generic password API is always available.
@@ -44,6 +46,8 @@ serde_json = "1.0.154"
 # Writes a rollback journal directly in a test. The same version and
 # features as `text2create-store`, so no package is added.
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+# Fake tools for execution tests; no package is added.
+text2create-tools = { path = "crates/text2create-tools", features = ["fake"] }
 # The local test server, for connection tests without a network connection.
 text2create-providers = { path = "crates/text2create-providers", features = ["test-server"] }
 # Runs the asynchronous connection test in tests. Already used by Tauri.

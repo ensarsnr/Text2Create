@@ -992,7 +992,9 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
   - A step of the application (ADR-0032) is recorded as running and handed to the application, which reports the outcome.
   - Any other run is recorded as running before the broker starts the program, and as succeeded or failed (with the exit code) after it ended.
   - The execution finishes on its own when every task succeeded or was skipped. When failed or cancelled tasks block the rest, the step reports them; the user retries them or cancels the execution, which cancels every task that has not started and finishes it.
-  - The orchestrator never runs a tool except through the broker. The application commands, progress events, and the approval dialog follow it (#25, #29).
+  - The orchestrator never runs a tool except through the broker.
+- **Application commands:** `run_execution` runs steps until the user is needed (approval, pause, blocked, or finished) and reports each task that ends on a channel. The project lock is taken for one step at a time, so a pause between steps takes effect; one `run_execution` runs at a time. A run that waits for approval is returned with exactly what it would do. `decide_run` prepares the run again and stores the decision only if it is still the request the user saw; after a restart, `run_execution` shows the waiting requests again and fails a task whose request changed. The approval dialog is #29.
+- **The project's `files/` directory** is the working directory of programs. The broker creates it if a new project has none yet, and refuses it if it is not a directory, for example a symbolic link.
 
 **Alternatives considered:**
 

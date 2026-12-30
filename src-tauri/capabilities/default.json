@@ -27,6 +27,15 @@
     "allow-answer-questions",
     "allow-decide-requirement",
     "allow-decide-plan",
-    "allow-generate-plan"
+    "allow-generate-plan",
+    "allow-start-execution",
+    "allow-current-execution",
+    "allow-run-execution",
+    "allow-decide-run",
+    "allow-pause-execution",
+    "allow-resume-execution",
+    "allow-cancel-execution",
+    "allow-cancel-task",
+    "allow-retry-task"
   ]
 }

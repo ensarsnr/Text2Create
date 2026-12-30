@@ -2,6 +2,7 @@
 
 mod ai_requests;
 mod ai_settings;
+mod execution;
 mod projects;
 mod secrets;
 mod understand;
@@ -54,6 +55,8 @@ pub fn run() {
             ));
             app.manage(ai_requests::RunningRequests::default());
             app.manage(understand::ClarificationState::default());
+            app.manage(execution::ExecutionRunner::default());
+            app.manage::<execution::ToolsState>(execution::Tools::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -81,6 +84,15 @@ pub fn run() {
             understand::extract_requirements,
             understand::answer_questions,
             understand::generate_plan,
+            execution::start_execution,
+            execution::current_execution,
+            execution::run_execution,
+            execution::decide_run,
+            execution::pause_execution,
+            execution::resume_execution,
+            execution::cancel_execution,
+            execution::cancel_task,
+            execution::retry_task,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Text2Create");

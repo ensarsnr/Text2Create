@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resume-execution"
+description = "Enables the resume_execution command without any pre-configured scope."
+commands.allow = ["resume_execution"]
+
+[[permission]]
+identifier = "deny-resume-execution"
+description = "Denies the resume_execution command without any pre-configured scope."
+commands.deny = ["resume_execution"]

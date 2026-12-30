@@ -99,6 +99,8 @@ pub enum BrokerError {
     Rejected,
     #[error("the program `{}` changed after the run was prepared; review the run again", .0.display())]
     ProgramChanged(PathBuf),
+    #[error("the project's files directory `{}` is not a directory", .0.display())]
+    WorkingDirectory(PathBuf),
     #[error("this is a step of the application; the application performs it")]
     ApplicationStep,
     #[error("the program could not be started: {0}")]
@@ -303,6 +305,9 @@ impl<'a> Broker<'a> {
                 return refuse(audit, error);
             }
         }
+        if let Err(error) = working_directory(&run.working_directory) {
+            return refuse(audit, error);
+        }
 
         let mut command = Command::new(&run.program);
         command
@@ -353,6 +358,23 @@ impl<'a> Broker<'a> {
     }
 }
 
+/// Makes sure that the working directory, the project's `files/`
+/// directory, is a directory and not a symbolic link, and creates it if a
+/// new project has no files yet.
+fn working_directory(directory: &std::path::Path) -> Result<(), BrokerError> {
+    match std::fs::create_dir(directory) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(BrokerError::Start(error)),
+    }
+    let metadata = std::fs::symlink_metadata(directory).map_err(BrokerError::Start)?;
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(BrokerError::WorkingDirectory(directory.to_owned()))
+    }
+}
+
 fn join_paths(paths: &[PathBuf]) -> std::ffi::OsString {
     std::env::join_paths(paths).unwrap_or_default()
 }
@@ -377,4 +399,33 @@ fn read_limited(mut reader: impl Read) -> (Vec<u8>, bool) {
         }
     }
     (kept, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_working_directory_must_be_a_directory() {
+        let root = std::env::temp_dir().join(format!("t2c-workdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let files = root.join("files");
+        working_directory(&files).unwrap();
+        assert!(files.is_dir());
+        working_directory(&files).unwrap();
+        std::fs::remove_dir(&files).unwrap();
+        std::os::unix::fs::symlink(&root, &files).unwrap();
+        assert!(matches!(
+            working_directory(&files),
+            Err(BrokerError::WorkingDirectory(_))
+        ));
+        std::fs::remove_file(&files).unwrap();
+        std::fs::write(&files, "").unwrap();
+        assert!(matches!(
+            working_directory(&files),
+            Err(BrokerError::WorkingDirectory(_))
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
