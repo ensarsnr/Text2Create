@@ -21,6 +21,7 @@ The repository contains a minimal desktop application skeleton: a Tauri 2 shell,
 │   │   ├── text2create-broker/ Execution broker: permission checks, approvals, and program runs (no Tauri dependency)
 │   │   ├── text2create-domains/  Engineering domains of the Project IR (electronics, embedded), with reviewed board data (no Tauri dependency)
 │   │   ├── text2create-ir/     Project IR v1 library (no Tauri dependency)
+│   │   ├── text2create-orchestrator/  The single orchestrator: runs executions of approved plans through the broker (no Tauri dependency)
 │   │   ├── text2create-providers/  AI provider adapters over HTTP (no Tauri dependency)
 │   │   ├── text2create-store/  SQLite project persistence (no Tauri dependency)
 │   │   ├── text2create-tools/  Typed tool declarations, application actions, and the tool registry (no Tauri dependency)

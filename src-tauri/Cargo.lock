@@ -3740,6 +3740,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "text2create-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "text2create-broker",
+ "text2create-ir",
+ "text2create-store",
+ "text2create-tools",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "text2create-providers"
 version = "0.1.0"
 dependencies = [

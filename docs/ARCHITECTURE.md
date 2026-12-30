@@ -135,7 +135,7 @@ Proposed properties:
 - Execution can be paused, resumed, cancelled, and retried.
 - A single orchestrator coordinates the work. Multi-agent frameworks are explicitly out of scope for now.
 
-Task runs and their states are implemented in the store ([ADR-0035](DECISIONS.md#adr-0035-task-run-state-machine-and-executions)): an execution of an approved plan has one task run per task and attempt in the project database, outside the Project IR, and its states change only through checked transitions. Runs that a restart interrupted are marked as failed and can be retried. The orchestrator that drives executions through the broker comes next (#25).
+Task runs and their states are implemented in the store ([ADR-0035](DECISIONS.md#adr-0035-task-run-state-machine-and-executions)): an execution of an approved plan has one task run per task and attempt in the project database, outside the Project IR, and its states change only through checked transitions. Runs that a restart interrupted are marked as failed and can be retried. The orchestrator (`text2create-orchestrator` crate, no Tauri dependency) drives an execution one step at a time in dependency order, through the broker only: it waits for the user's decision on consequential runs, hands steps of the application to the application, and records every state change before the next one, so an execution continues after a restart. It is not connected to the application yet.
 
 ### Tool Execution and Approval System (Proposal)
 
