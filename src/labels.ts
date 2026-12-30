@@ -122,6 +122,8 @@ export function planStatusLabel(status: PlanStatus): string {
 const ACTIONS: Record<string, string> = {
   "embedded.generate_firmware": "Write the firmware with the AI model",
   "embedded.compile_firmware": "Compile the firmware",
+  "cad3d.generate_scad": "Write the 3D model with the AI model",
+  "cad3d.openscad.render": "Render the 3D model with OpenSCAD",
 };
 
 /** A plain-language name of a task's action, or the action as recorded. */

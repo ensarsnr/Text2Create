@@ -11,12 +11,12 @@
 //! and refuses the decision if it is no longer the run the user saw. Only
 //! the user's answer creates a decision; nothing from a model reaches it.
 //!
-//! **Limits.** The built-in registry has no program tools yet (#33), and the
-//! application cannot perform its own steps yet (#34): such a step fails
-//! with [`STEP_NOT_AVAILABLE`]. No program search directory is configured
-//! yet (#33). The project lock is held while a step runs, so other project
-//! commands wait for it; time limits and stopping a running program are
-//! #27.
+//! **Limits.** The only program tool is OpenSCAD's renderer (#102), found
+//! in [`default_search`]; configurable search directories are #33. The
+//! application cannot perform its own steps yet (#34, #102): such a step
+//! fails with [`STEP_NOT_AVAILABLE`]. The project lock is held while a step
+//! runs, so other project commands wait for it; a running program can be
+//! stopped without it (#27).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -306,10 +306,10 @@ pub enum RunDecision {
 
 // --------------------------------------------------------------- service
 
-/// The tools and programs of executions: the built-in registry, and no
-/// program search directory yet (#33). `stop` stops the program that is
-/// running (#27); it is shared without the project lock, which a running
-/// program's step holds.
+/// The tools and programs of executions: the built-in registry and the
+/// program search directories ([`default_search`]; configurable ones are
+/// #33). `stop` stops the program that is running (#27); it is shared
+/// without the project lock, which a running program's step holds.
 pub struct Tools {
     pub registry: Registry,
     pub search: Vec<std::path::PathBuf>,
@@ -320,10 +320,24 @@ impl Default for Tools {
     fn default() -> Self {
         Self {
             registry: text2create_tools::builtin::registry(),
-            search: Vec::new(),
+            search: default_search(std::env::var_os("HOME").map(std::path::PathBuf::from)),
             stop: Cancellation::new(),
         }
     }
+}
+
+/// The directories where programs are found until they can be configured
+/// (#33): where OpenSCAD's macOS application keeps its program, in
+/// `/Applications` and in the user's `~/Applications` (#102). The program is
+/// `OpenSCAD` there; the volumes of macOS ignore case by default, so the
+/// declared name `openscad` finds it.
+pub fn default_search(home: Option<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    const OPENSCAD: &str = "OpenSCAD.app/Contents/MacOS";
+    let mut search = vec![std::path::Path::new("/Applications").join(OPENSCAD)];
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
+        search.push(home.join("Applications").join(OPENSCAD));
+    }
+    search
 }
 
 impl Tools {
@@ -803,6 +817,23 @@ mod tests {
 
     fn path(s: &str) -> ProjectPath {
         ProjectPath::try_from(s.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn programs_are_found_where_openscad_is_installed() {
+        assert_eq!(
+            default_search(Some(PathBuf::from("/Users/someone"))),
+            [
+                PathBuf::from("/Applications/OpenSCAD.app/Contents/MacOS"),
+                PathBuf::from("/Users/someone/Applications/OpenSCAD.app/Contents/MacOS"),
+            ]
+        );
+        // A home that is not an absolute path is not searched.
+        assert_eq!(
+            default_search(Some(PathBuf::from("relative"))),
+            [PathBuf::from("/Applications/OpenSCAD.app/Contents/MacOS")]
+        );
+        assert_eq!(default_search(None).len(), 1);
     }
 
     /// Tools with a fake `embedded.compile_firmware` that runs `t2c-build`,

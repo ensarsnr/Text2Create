@@ -1,7 +1,7 @@
 [package]
 name = "text2create-domains"
 version = "0.1.0"
-description = "Engineering domains of the Project IR (electronics), for Text2Create"
+description = "Engineering domains of the Project IR (electronics, embedded, cad3d), for Text2Create"
 authors = ["The Text2Create Contributors"]
 license = "Apache-2.0"
 repository = "https://github.com/ensarsnr/Text2Create"
@@ -14,6 +14,7 @@ rust-version = "1.92"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 text2create-ir = { path = "../text2create-ir" }
+thiserror = "2.0.21"
 
 [dev-dependencies]
 # A test checks that every built-in tool performs an action kind of a domain.

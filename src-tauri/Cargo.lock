@@ -3728,6 +3728,7 @@ dependencies = [
  "serde_json",
  "text2create-ir",
  "text2create-tools",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -58,6 +58,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0033](#adr-0033-plan-generation) | Plan generation | Accepted (provisional) |
 | [ADR-0034](#adr-0034-execution-broker-and-approval-by-impact) | Execution broker and approval by impact | Accepted (provisional) |
 | [ADR-0035](#adr-0035-task-run-state-machine-and-executions) | Task run state machine and executions | Accepted (provisional) |
+| [ADR-0036](#adr-0036-3d-models-with-openscad) | 3D models with OpenSCAD | Accepted (provisional) |
 
 ---
 
@@ -1022,6 +1023,40 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 
 - An execution survives restarts, but a task that was running when the application stopped must be retried by the user.
 - Executions and task runs are local to the project database, like approvals: copying only the Project IR to another computer does not copy them.
+
+## ADR-0036: 3D models with OpenSCAD
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-30
+
+**Context:** Text2Create's goal is to turn a description into something that can be built. The maintainer wants a printable 3D part, written by the AI model of their choice (Gemma on Ollama on their own computer, reached through Tailscale; ADR-0026). [#102](https://github.com/ensarsnr/Text2Create/issues/102) asks for a `cad3d` domain, an application step that writes OpenSCAD source with the AI model, and a program tool that renders it to STL with OpenSCAD, which the user installs. On 2026-12-30 the maintainer chose to do this before the rest of Milestone 4 (#27 logs, #28 validation). OpenSCAD source written by a model is untrusted (ADR-0011), and OpenSCAD can read other files.
+
+**Decision:**
+
+- **A `cad3d` domain, version 1**, in the `text2create-domains` crate:
+  - artifact kinds `scad_model` (OpenSCAD source, `.scad`) and `stl_mesh` (the rendered mesh, `.stl`);
+  - action kinds `generate_scad` and `openscad.render`;
+  - no entity kinds yet: a part's dimensions are requirements of the project, and its geometry is the source.
+- **Two built-in tools:**
+  - `cad3d.generate_scad` (version 1), an application action. Its one parameter, `model`, must be `models/<name>.scad`, with a name of lowercase letters, digits, and underscores. It writes under `models/` and uses the AI model; impact `ProjectChange`.
+  - `cad3d.openscad.render` (version 1), a program tool with the same parameter. It runs `openscad -o models/<name>.stl models/<name>.scad`, reads and writes under `models/`, and uses no network or hardware; impact `ProjectChange`, so approving the plan covers it. Its time limit is 10 minutes.
+- **Where OpenSCAD is found:** until search directories can be configured (#33), programs are searched in `/Applications/OpenSCAD.app/Contents/MacOS` and `~/Applications/OpenSCAD.app/Contents/MacOS`, where OpenSCAD's macOS application keeps its program. Its file is named `OpenSCAD`; macOS volumes ignore case by default, so the declared name `openscad` finds it. On a volume that distinguishes case, it is not found. OpenSCAD (GPL-2.0) is not bundled or linked; the broker only runs it.
+- **Generated source must be self-contained.** `include` and `use` load other source, `import()` and `surface()` load meshes and images, and the `dxf_*` functions and the `file` parameter read drawings. Before generated source is written, `cad3d::scad::check_source` refuses source that uses any of these words outside comments and strings, that is empty or larger than 64 KiB, or that contains control characters. Messages name the word and the line, never the source. The program runs with the broker's limits (working directory `files/`, an allow-listed environment without `OPENSCADPATH`, no standard input).
+- **No automatic repair.** When OpenSCAD refuses the source, its error output is shown with the task, which fails. The source is not sent back to the model on its own, because nothing is retried automatically (ADR-0023). Retrying the generation task asks the model again; sending the error with that retry is left to a later decision.
+
+**Alternatives considered:**
+
+- Allowing `include` and `use` of files under `models/`: generated models do not need libraries, and a file there could itself be generated.
+- A `cad3d.part` entity with dimensions: nothing proposes entities yet, and the requirements already state the dimensions. Checking a mesh against them is validation (#28).
+- Searching Homebrew's `bin` directories: they are configured with #33; OpenSCAD's application is the documented installation on macOS.
+- Asking the model to repair failed source automatically: a retry the user did not ask for (ADR-0023).
+
+**Validation required:** a manual run with a real OpenSCAD installation and a real model (#102).
+
+**Consequences:**
+
+- Plans can contain `cad3d.generate_scad` and `cad3d.openscad.render` tasks, and the plan check accepts them. Performing the generation step, recording the rendered mesh as an artifact, and checking the mesh follow in their own changes; until the first, the generation step fails with "Text2Create cannot perform this step yet".
+- The domains crate gains a dependency on `thiserror`, which the workspace already uses; no new packages.
 
 ---
 
