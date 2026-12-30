@@ -57,6 +57,7 @@ This log records architecture and project decisions using lightweight Architectu
 | [ADR-0032](#adr-0032-application-actions-in-the-tool-registry) | Application actions in the tool registry | Accepted (provisional) |
 | [ADR-0033](#adr-0033-plan-generation) | Plan generation | Accepted (provisional) |
 | [ADR-0034](#adr-0034-execution-broker-and-approval-by-impact) | Execution broker and approval by impact | Accepted (provisional) |
+| [ADR-0035](#adr-0035-task-run-state-machine-and-executions) | Task run state machine and executions | Accepted (provisional) |
 
 ---
 
@@ -951,6 +952,52 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - A program that ignores its arguments can still read or write other files or reach the network, because there is no operating-system sandbox; that is a separate research issue. The broker limits what runs and what it is given, and the approval shows what it declares.
 - A program can only run if it is in one of the search directories. Users with tools elsewhere need the application to add that directory (to be designed with the tool adapters, #33).
 - The broker uses Unix file APIs; the application targets macOS.
+
+---
+
+## ADR-0035: Task run state machine and executions
+
+- **Status:** Accepted (provisional)
+- **Date:** 2026-12-30
+
+**Context:** [#25](https://github.com/ensarsnr/Text2Create/issues/25) asks for a single orchestrator that runs approved plans through a persisted task state machine, with pause, resume, cancel, and retry, and that resumes after a restart. ADR-0008 keeps task runs and execution status outside the Project IR, whose tasks describe planned work only; the IR already has a `TaskRunId` for the provenance of changes made by a task run. The broker (ADR-0034) runs one prepared request at a time and asks for approvals of consequential runs.
+
+**Decision:**
+
+- **Executions and task runs are stored in the project database** (schema version 6), next to approvals and the audit log:
+  - An execution runs one approved plan. At most one execution of a project is unfinished; it is `running` or `paused`, and then `finished`.
+  - An execution has one task run per task of the plan. A task run is one attempt, identified by a `TaskRunId`, so changes it makes can name it in their provenance. A retry adds a new attempt, and earlier attempts are kept.
+- **A typed state machine:** a task run is `pending`, `waiting_for_approval`, `running`, `succeeded`, `failed`, `cancelled`, or `skipped`. States that need a request digest or a reason carry it. Its state changes only through transitions that `TaskState::after` accepts, and the store has no other way to change it:
+
+  | From | Transition | To |
+  | --- | --- | --- |
+  | `pending` | await approval | `waiting_for_approval` |
+  | `pending` | start | `running` |
+  | `waiting_for_approval` | start (the same request) | `running` |
+  | `running` | succeed | `succeeded` |
+  | `pending`, `waiting_for_approval`, `running` | fail | `failed` |
+  | `pending`, `waiting_for_approval` | cancel | `cancelled` |
+
+  - A failed or cancelled task can be retried. Succeeded and skipped runs are final.
+  - A rejected approval cancels the task run (ADR-0034: a rejection stops the task).
+  - Tasks that the plan skips or cancels start as `skipped`.
+  - A task whose dependency has not succeeded stays `pending`, so retrying the dependency lets it run.
+  - A running task cannot be cancelled until stopping programs exists ([#27](https://github.com/ensarsnr/Text2Create/issues/27)).
+- **Pause** stops new tasks from starting; a running task ends normally. Only a `running` execution starts tasks. An execution finishes only when every latest attempt has ended.
+- **Restarts:** a task run is `running` in the database only while the application runs it. When a project is opened, such runs are marked as failed because they were interrupted (`recover_interrupted_runs`). They are not run again automatically, because nothing tells whether the program completed, and running a consequential step twice could repeat its effects. The user can retry them. Waiting approvals, pending tasks, and pause survive a restart unchanged.
+- **The orchestrator (next part of #25)** drives an execution sequentially in dependency order: it prepares each ready task through the broker, waits for the user's approval when the broker requires one, and records each state change before and after the run. It never runs a tool except through the broker. The application commands and progress events follow it.
+
+**Alternatives considered:**
+
+- Execution status in the Project IR: rejected by ADR-0008; every state change would add a document revision and a history entry.
+- Running interrupted tasks again automatically: simpler resumption, but it could repeat effects outside the project.
+- One type per state (typestate): states are read back from the database at run time, so a checked transition function with a test of every pair of state and transition gives the same guarantee at the only place where states change.
+- Marking the dependents of a failed task as skipped: retrying the failed task would then need to reopen them.
+
+**Consequences:**
+
+- An execution survives restarts, but a task that was running when the application stopped must be retried by the user.
+- Executions and task runs are local to the project database, like approvals: copying only the Project IR to another computer does not copy them.
 
 ---
 

@@ -135,6 +135,8 @@ Proposed properties:
 - Execution can be paused, resumed, cancelled, and retried.
 - A single orchestrator coordinates the work. Multi-agent frameworks are explicitly out of scope for now.
 
+Task runs and their states are implemented in the store ([ADR-0035](DECISIONS.md#adr-0035-task-run-state-machine-and-executions)): an execution of an approved plan has one task run per task and attempt in the project database, outside the Project IR, and its states change only through checked transitions. Runs that a restart interrupted are marked as failed and can be retried. The orchestrator that drives executions through the broker comes next (#25).
+
 ### Tool Execution and Approval System (Proposal)
 
 Engineering tools (for example KiCad, ngspice, Arduino CLI, ESP-IDF) are invoked through tool adapters with declared permissions.
