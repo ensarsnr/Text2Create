@@ -195,7 +195,7 @@ fn the_request_keeps_instructions_and_description_apart() {
     assert_eq!(output.name, "project_requirements");
     assert_eq!(output.schema, schema());
     assert!(output.require_schema);
-    assert_eq!(PROMPT_VERSION, "requirements-v2");
+    assert_eq!(PROMPT_VERSION, "requirements-v3");
 
     // The digest depends on the description and nothing else that varies.
     let again = Prompt::new("A fan controller\nwith a display.").unwrap();
@@ -494,4 +494,24 @@ fn the_source_records_the_model_and_the_digests() {
     ] {
         assert!(prompt.source(provider, model, &answer).is_err());
     }
+}
+
+#[test]
+fn projects_about_3d_parts_are_supported() {
+    let prompt = Prompt::new(DESCRIPTION).unwrap();
+    let Interpretation::Supported { domains, .. } = prompt
+        .interpret(&answer_with(|a| a["domains"] = json!(["cad3d"])))
+        .unwrap()
+    else {
+        panic!("not supported");
+    };
+    assert_eq!(domains, [Domain::Cad3d]);
+    assert_eq!(Domain::Cad3d.as_str(), "cad3d");
+    assert!(SYSTEM_PROMPT.contains("- cad3d: 3D parts"));
+    // Other domains are still refused.
+    assert!(
+        prompt
+            .interpret(&answer_with(|a| a["domains"] = json!(["cad"])))
+            .is_err()
+    );
 }

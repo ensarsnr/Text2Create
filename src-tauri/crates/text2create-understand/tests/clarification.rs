@@ -181,7 +181,7 @@ fn answers_update_the_requirements_traceably_and_questions_are_never_repeated() 
     assert_eq!(sent["may_ask"], true);
     assert_eq!(sent["requirements"][0]["id"], watering.to_string());
     assert_eq!(sent["requirements"][0]["status"], "proposed");
-    assert_eq!(PROMPT_VERSION, "clarification-v1");
+    assert_eq!(PROMPT_VERSION, "clarification-v2");
 
     let result = c.finish_round(
         &round,

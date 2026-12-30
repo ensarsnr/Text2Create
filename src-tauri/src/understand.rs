@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(sent.messages[0].content, DESCRIPTION);
         assert_eq!(sent.max_output_tokens, 8_000);
         assert!(matches!(&sent.output, OutputFormat::Json(json) if json.require_schema));
-        assert_eq!(PROMPT_VERSION, "requirements-v2");
+        assert_eq!(PROMPT_VERSION, "requirements-v3");
 
         // The change is saved: it is there after the project is opened again.
         assert_eq!(requirement_count(&setup), 2);

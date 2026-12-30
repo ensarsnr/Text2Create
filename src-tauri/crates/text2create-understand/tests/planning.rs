@@ -130,7 +130,7 @@ fn the_request_lists_confirmed_requirements_and_the_available_actions() {
     let prompt = setup.prompt();
     let request = prompt.request();
     assert_eq!(request.system.as_deref(), Some(SYSTEM_PROMPT));
-    assert_eq!(PROMPT_VERSION, "planning-v1");
+    assert_eq!(PROMPT_VERSION, "planning-v2");
     assert_eq!(request.messages.len(), 1);
     assert_eq!(request.messages[0].role, Role::User);
     let context: Value = serde_json::from_str(&request.messages[0].content).unwrap();
