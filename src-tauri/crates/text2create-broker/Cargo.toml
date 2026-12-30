@@ -22,3 +22,5 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 text2create-tools = { path = "../text2create-tools", features = ["fake"] }
+# Identifiers of records in test projects.
+uuid = "1.29.3"

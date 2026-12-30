@@ -3714,6 +3714,7 @@ dependencies = [
  "text2create-store",
  "text2create-tools",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

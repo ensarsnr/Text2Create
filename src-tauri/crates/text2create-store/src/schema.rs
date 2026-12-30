@@ -70,6 +70,38 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         CHECK (before IS NOT NULL OR after IS NOT NULL),
         CHECK (before IS NULL OR after IS NULL OR before != after)
     ) STRICT;",
+    // 5: run approvals and the audit log of tool runs (ADR-0034), outside
+    // the Project IR. `approvals` holds the user's decision about one run
+    // request, named by the SHA-256 digest of `description`, the request as
+    // the user saw it; `used_at` is set when a run takes the decision, and a
+    // request has at most one unused decision. `audit_log` is append-only:
+    // what the execution broker did or refused, in order.
+    "CREATE TABLE approvals (
+        id INTEGER PRIMARY KEY,
+        plan TEXT NOT NULL,
+        task TEXT NOT NULL,
+        request TEXT NOT NULL,
+        description TEXT NOT NULL,
+        decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
+        decided_at TEXT NOT NULL,
+        used_at TEXT
+    ) STRICT;
+    CREATE UNIQUE INDEX approvals_unused ON approvals (request) WHERE used_at IS NULL;
+    CREATE TABLE audit_log (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL,
+        plan TEXT NOT NULL,
+        task TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (
+            kind IN ('refused', 'approved', 'rejected', 'started', 'finished')
+        ),
+        request TEXT,
+        reason TEXT,
+        exit_code INTEGER,
+        CHECK ((kind = 'refused') = (request IS NULL)),
+        CHECK ((kind = 'refused') = (reason IS NOT NULL)),
+        CHECK (kind = 'finished' OR exit_code IS NULL)
+    ) STRICT;",
 ];
 
 /// The schema version this build creates and reads.
@@ -312,6 +344,73 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn a_database_from_before_run_records_gets_empty_approvals_and_audit_log() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        transaction
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        run(&transaction, &MIGRATIONS[..4], 0).unwrap();
+        transaction.commit().unwrap();
+        assert!(table_columns(&connection, "approvals").is_empty());
+
+        migrate(&mut connection, Path::new("test")).unwrap();
+        assert_eq!(header(&connection).unwrap().1, SCHEMA_VERSION);
+        assert_eq!(
+            table_columns(&connection, "approvals"),
+            [
+                "id",
+                "plan",
+                "task",
+                "request",
+                "description",
+                "decision",
+                "decided_at",
+                "used_at"
+            ]
+        );
+        assert_eq!(
+            table_columns(&connection, "audit_log"),
+            [
+                "sequence",
+                "at",
+                "plan",
+                "task",
+                "kind",
+                "request",
+                "reason",
+                "exit_code"
+            ]
+        );
+        // An entry must have the columns of its kind.
+        for (kind, request, reason, exit_code) in [
+            ("refused", Some("r"), Some("why"), None),
+            ("refused", None, None, None),
+            ("started", None, None, None),
+            ("started", Some("r"), Some("why"), None),
+            ("started", Some("r"), None, Some(0)),
+            ("other", Some("r"), None, None),
+        ] {
+            assert!(
+                connection
+                    .execute(
+                        "INSERT INTO audit_log (at, plan, task, kind, request, reason, exit_code)
+                         VALUES ('t', 'p', 't', ?1, ?2, ?3, ?4)",
+                        rusqlite::params![kind, request, reason, exit_code],
+                    )
+                    .is_err(),
+                "{kind} {request:?} {reason:?} {exit_code:?}"
+            );
+        }
+        // Two unused decisions about one request are refused.
+        let insert =
+            "INSERT INTO approvals (plan, task, request, description, decision, decided_at)
+                      VALUES ('p', 't', 'r', '{}', 'approved', 't')";
+        connection.execute(insert, []).unwrap();
+        assert!(connection.execute(insert, []).is_err());
     }
 
     #[test]

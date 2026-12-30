@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use serde_json::json;
 use sha2::Digest as _;
 use text2create_ir::ids::{PlanId, TaskId};
-use text2create_ir::scalar::{Digest, Kind, ProjectPath};
+use text2create_ir::scalar::{Digest, Kind, ProjectPath, Timestamp};
+use text2create_store::{ApprovalDecision, ApprovalRecord};
 use text2create_tools::{AppRun, Hardware, Impact};
 
 use crate::programs::hex;
@@ -73,10 +74,30 @@ pub struct ProgramRun {
 }
 
 impl RunRequest {
-    /// The digest of everything the request states. An approval names the
-    /// request by this digest, so a request that changes in any way needs a
-    /// new approval.
+    /// The digest of everything the request states ([`RunRequest::description`]).
+    /// An approval names the request by this digest, so a request that
+    /// changes in any way needs a new approval.
     pub fn digest(&self) -> Digest {
+        hex(&sha2::Sha256::digest(self.description().as_bytes()))
+    }
+
+    /// The record of the user's decision about this request, made at `at`.
+    /// Only the application makes it, from the user's decision.
+    pub fn approval_record(&self, decision: ApprovalDecision, at: Timestamp) -> ApprovalRecord {
+        ApprovalRecord {
+            plan: self.plan,
+            task: self.task,
+            request: self.digest(),
+            description: self.description(),
+            decision,
+            decided_at: at,
+        }
+    }
+
+    /// Everything the request states, as compact JSON (the same text for the
+    /// same request):
+    /// what an approval record keeps of what the user saw.
+    pub fn description(&self) -> String {
         let action = match &self.action {
             Action::Program(run) => json!({
                 "program": run.program.to_string_lossy(),
@@ -102,7 +123,7 @@ impl RunRequest {
             "impact": format!("{:?}", self.impact),
             "action": action,
         });
-        hex(&sha2::Sha256::digest(value.to_string().as_bytes()))
+        value.to_string()
     }
 }
 

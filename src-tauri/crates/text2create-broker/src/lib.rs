@@ -24,7 +24,11 @@
 //! Programs run with an empty environment except an allow-list
 //! ([`ENVIRONMENT`]), so no secret of the application's environment reaches
 //! them. They get no standard input. Every refusal, approval decision,
-//! start, and end is reported to an [`Audit`].
+//! start, and end is reported to an [`Audit`]; [`ProjectAudit`] keeps them in
+//! the project database, and a program starts only after its start was
+//! recorded. The user's decisions are stored as [`ApprovalRecord`]s
+//! ([`RunRequest::approval_record`]) in the project database, and each is
+//! used by one run only (`OpenProject::take_approval`).
 //!
 //! **Limits.** There is no operating-system sandbox (a separate research
 //! issue): the broker checks what a run declares and what it is given, but
@@ -43,8 +47,9 @@ mod programs;
 mod request;
 
 pub use broker::{
-    Approval, ApprovalDecision, Audit, AuditEvent, Broker, BrokerError, ENVIRONMENT,
-    MAX_OUTPUT_BYTES, ProgramOutput,
+    Approval, Audit, Broker, BrokerError, ENVIRONMENT, MAX_OUTPUT_BYTES, ProgramOutput,
+    ProjectAudit,
 };
 pub use programs::{Program, Programs, ProgramsError};
 pub use request::{Action, ApprovalNeed, ProgramRun, RunRequest};
+pub use text2create_store::{ApprovalDecision, ApprovalRecord, AuditEvent};

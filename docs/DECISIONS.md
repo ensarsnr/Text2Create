@@ -928,13 +928,19 @@ The schema definition approach is decided in [ADR-0014](#adr-0014-project-ir-sch
 - **Environment:**
   - Programs start with an empty environment except an allow-list (`HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `USER`), with `PATH` set to the search directories, so secrets in the application's environment never reach them.
   - They get no standard input, and arguments never pass through a shell.
-- **Audit:** every refusal, approval, rejection, start, and end is reported to an audit sink with the task and the request digest.
+- **Audit:** every refusal, approval, rejection, start, and end is reported to an audit sink with the plan, the task, and the request digest. Recording can fail: a program starts only after its start was recorded, and the broker stops with an error when an event cannot be recorded.
 - **Output:** the broker keeps at most 1 MiB of standard output and of standard error and marks truncation. Time limits, cancellation, process-tree termination, and stored logs are [#27](https://github.com/ensarsnr/Text2Create/issues/27).
 - **Application actions** (ADR-0032) are prepared and checked like other runs, but the application performs them; the broker refuses to run them.
-- **Where records are stored (proposed for the next part of #26):** approval decisions and audit events refer to runs on one computer (program paths and digests), and task runs are stored outside the Project IR (PROJECT_IR, #27). They will therefore be stored with the task runs in the project database, linked to the plan, the task, and the user's provenance, rather than in the Project IR document as the issue first suggested. The application commands, events, and the approval dialog (#29) come with that part.
+- **Where records are stored:** approval decisions and audit events refer to runs on one computer (program paths and digests), and task runs are stored outside the Project IR (ADR-0008, #27). They are therefore stored in the project database (schema version 5), not in the Project IR document as #26 first suggested:
+  - `approvals` holds each decision with the plan, the task, the request digest, and the request's description as the user saw it (`RunRequest::description`), whose digest must be the request digest. A decision is accepted only for an active task of an approved plan of the project.
+  - An approval is used by one run only: the application takes it (`OpenProject::take_approval`) before the run, and a later run of the same request needs a new decision. A request has at most one unused decision.
+  - `audit_log` is append-only, with the time of each event (`ProjectAudit`).
+  - Approval records are not Project IR provenance records, because they change nothing in the document. They name the plan and the task, whose approval provenance is in the IR. The store cannot tell who decided; only the application creates decisions, from the user's answer in the approval dialog.
+- **Still to come:** the application commands, events, and the approval dialog (#29) come with the orchestrator (#25), which takes approvals and runs tasks in order.
 
 **Alternatives considered:**
 
+- Approval records in the Project IR, as #26 first suggested: they would put program paths and file digests of one computer into the project document, which is meant to be portable, and every run would add a document revision and a history entry.
 - Approval of every run, even after the plan is approved: safer, but it asks the user again for changes that the history can undo.
 - Plan approval for everything: fewer prompts, but consequential runs would happen without the user seeing the exact operation, which ADR-0011 forbids.
 - Searching the user's `PATH`: a changed `PATH` or a directory such as `.` could substitute a program.
@@ -956,6 +962,5 @@ These questions do not yet have ADRs. They should be resolved through discussion
 | --- | --- | --- |
 | Frontend tooling | Which state management and component library? (Build tool decided in ADR-0012.) | 1–2 |
 | Sandboxing | What isolation is practical for tool execution on macOS? | 4 |
-| Approval UX | Per action, per plan, or per session approvals? | 4 |
 | First workflow | Which concrete electronics or embedded workflow is the first end-to-end target? | 5 |
 | Distribution | Code signing, notarization, and update mechanism for macOS | 7 |

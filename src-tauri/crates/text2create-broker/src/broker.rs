@@ -7,7 +7,11 @@ use std::process::{Command, Stdio};
 use text2create_ir::ids::TaskId;
 use text2create_ir::model::{Plan, PlanStatus, TaskDisposition};
 use text2create_ir::scalar::{Digest, ProjectPath};
-use text2create_store::{ArtifactError, FILES_DIRECTORY, confine_path};
+use text2create_ir::source::Clock;
+use text2create_store::{
+    ApprovalDecision, ApprovalRecord, ArtifactError, AuditEvent, FILES_DIRECTORY, OpenProject,
+    StoreError, confine_path,
+};
 use text2create_tools::{Arg, PrepareError, Registry, Run};
 
 use crate::programs::{Programs, ProgramsError, digest_file};
@@ -32,40 +36,39 @@ pub struct Approval {
     pub decision: ApprovalDecision,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApprovalDecision {
-    Approved,
-    Rejected,
+impl From<&ApprovalRecord> for Approval {
+    fn from(record: &ApprovalRecord) -> Self {
+        Self {
+            request: record.request.clone(),
+            decision: record.decision,
+        }
+    }
 }
 
-/// Something the broker did or refused, for the audit record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AuditEvent {
-    /// A task was refused before anything ran.
-    Refused { task: TaskId, reason: String },
-    /// The user approved the request.
-    Approved { task: TaskId, request: Digest },
-    /// The user rejected the request; the task stops.
-    Rejected { task: TaskId, request: Digest },
-    /// The program started.
-    Started { task: TaskId, request: Digest },
-    /// The program ended with an exit code, or `None` if a signal ended it.
-    Finished {
-        task: TaskId,
-        request: Digest,
-        exit_code: Option<i32>,
-    },
-}
-
-/// Where the broker reports what it does. The application stores the
-/// events with the task's runs.
+/// Where the broker reports what it does. A program starts only after its
+/// start was recorded; if an event cannot be recorded, the broker stops
+/// with [`BrokerError::Audit`].
 pub trait Audit {
-    fn record(&mut self, event: AuditEvent);
+    fn record(&mut self, event: AuditEvent) -> Result<(), StoreError>;
 }
 
 impl Audit for Vec<AuditEvent> {
-    fn record(&mut self, event: AuditEvent) {
+    fn record(&mut self, event: AuditEvent) -> Result<(), StoreError> {
         self.push(event);
+        Ok(())
+    }
+}
+
+/// The audit log of a project's database ([`OpenProject::record_audit`]),
+/// with the time of every event from `clock`.
+pub struct ProjectAudit<'a> {
+    pub project: &'a OpenProject,
+    pub clock: &'a mut dyn Clock,
+}
+
+impl Audit for ProjectAudit<'_> {
+    fn record(&mut self, event: AuditEvent) -> Result<(), StoreError> {
+        self.project.record_audit(&self.clock.now(), &event)
     }
 }
 
@@ -100,6 +103,11 @@ pub enum BrokerError {
     ApplicationStep,
     #[error("the program could not be started: {0}")]
     Start(#[source] io::Error),
+    /// An event could not be recorded in the audit log. A program whose
+    /// start was not recorded did not run; one whose end was not recorded
+    /// ran, and its output is lost.
+    #[error("the run could not be recorded: {0}")]
+    Audit(#[source] StoreError),
 }
 
 /// What a program wrote and how it ended.
@@ -151,12 +159,19 @@ impl<'a> Broker<'a> {
         task: TaskId,
         audit: &mut dyn Audit,
     ) -> Result<RunRequest, BrokerError> {
-        self.prepare_checked(plan, task).inspect_err(|error| {
-            audit.record(AuditEvent::Refused {
-                task,
-                reason: error.to_string(),
-            });
-        })
+        match self.prepare_checked(plan, task) {
+            Ok(request) => Ok(request),
+            Err(error) => {
+                audit
+                    .record(AuditEvent::Refused {
+                        plan: plan.id,
+                        task,
+                        reason: error.to_string(),
+                    })
+                    .map_err(BrokerError::Audit)?;
+                Err(error)
+            }
+        }
     }
 
     fn prepare_checked(&self, plan: &Plan, task_id: TaskId) -> Result<RunRequest, BrokerError> {
@@ -237,13 +252,16 @@ impl<'a> Broker<'a> {
         approval: Option<&Approval>,
         audit: &mut dyn Audit,
     ) -> Result<ProgramOutput, BrokerError> {
-        let task = request.task;
+        let (plan, task) = (request.plan, request.task);
         let digest = request.digest();
         let refuse = |audit: &mut dyn Audit, error: BrokerError| {
-            audit.record(AuditEvent::Refused {
-                task,
-                reason: error.to_string(),
-            });
+            audit
+                .record(AuditEvent::Refused {
+                    plan,
+                    task,
+                    reason: error.to_string(),
+                })
+                .map_err(BrokerError::Audit)?;
             Err(error)
         };
         let Action::Program(run) = &request.action else {
@@ -259,16 +277,22 @@ impl<'a> Broker<'a> {
                     decision: ApprovalDecision::Rejected,
                     ..
                 }) => {
-                    audit.record(AuditEvent::Rejected {
-                        task,
-                        request: digest,
-                    });
+                    audit
+                        .record(AuditEvent::Rejected {
+                            plan,
+                            task,
+                            request: digest,
+                        })
+                        .map_err(BrokerError::Audit)?;
                     return Err(BrokerError::Rejected);
                 }
-                Some(_) => audit.record(AuditEvent::Approved {
-                    task,
-                    request: digest.clone(),
-                }),
+                Some(_) => audit
+                    .record(AuditEvent::Approved {
+                        plan,
+                        task,
+                        request: digest.clone(),
+                    })
+                    .map_err(BrokerError::Audit)?,
             }
         }
         if digest_file(&run.program).ok().as_ref() != Some(&run.program_digest) {
@@ -294,25 +318,31 @@ impl<'a> Broker<'a> {
                 command.env(name, value);
             }
         }
+        audit
+            .record(AuditEvent::Started {
+                plan,
+                task,
+                request: digest.clone(),
+            })
+            .map_err(BrokerError::Audit)?;
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return refuse(audit, BrokerError::Start(error)),
         };
-        audit.record(AuditEvent::Started {
-            task,
-            request: digest.clone(),
-        });
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let stderr_reader = std::thread::spawn(move || read_limited(stderr));
         let (stdout, stdout_truncated) = read_limited(stdout);
         let (stderr, stderr_truncated) = stderr_reader.join().unwrap_or_default();
         let exit_code = child.wait().ok().and_then(|status| status.code());
-        audit.record(AuditEvent::Finished {
-            task,
-            request: digest,
-            exit_code,
-        });
+        audit
+            .record(AuditEvent::Finished {
+                plan,
+                task,
+                request: digest,
+                exit_code,
+            })
+            .map_err(BrokerError::Audit)?;
         Ok(ProgramOutput {
             exit_code,
             stdout,
