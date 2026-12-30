@@ -689,6 +689,23 @@ export interface ExecutionEvent {
     stderr: string;
     truncated: boolean;
   } | null;
+  /** The check of the 3D mesh the task rendered, if it rendered one. */
+  mesh: MeshCheck | null;
+}
+
+/**
+ * The size of a rendered STL mesh and whether its surface is closed. It does
+ * not say whether the part meets the requirements.
+ */
+export interface MeshCheck {
+  path: string;
+  /** X, Y, and Z in millimetres, if the mesh could be measured. */
+  size_mm: [number, number, number] | null;
+  triangles: number;
+  /** Edges not shared by exactly two triangles; 0 when the mesh is closed. */
+  open_edges: number;
+  /** Why the mesh could not be checked. */
+  problem: string | null;
 }
 
 /** Starts an execution of the approved plan `plan` of the open project. */

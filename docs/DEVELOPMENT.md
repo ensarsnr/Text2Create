@@ -196,7 +196,7 @@ Writing a 3D model ([ADR-0036](DECISIONS.md#adr-0036-3d-models-with-openscad)) i
 3. Create a project and describe a simple part, such as "A box with a lid, 80 x 60 x 40 mm outside, walls 2 mm thick." The composer lists `3D parts` among the domains, and the requirements state the dimensions.
 4. Confirm the requirements, generate a plan, and check that it has a task that writes `models/<name>.scad` and a task that renders the same file, which depends on it. Approve the plan.
 5. Select **Run plan**. The first task waits for the model; **Stop the running task** stops it, and retrying asks the model again. When it succeeds, `files/models/<name>.scad` in the project directory holds the source, and the history shows the file with the model as its author. The render then runs OpenSCAD and writes `files/models/<name>.stl`.
-6. Open the STL in a slicer or in Preview, and check its size against the requirements. A render that fails shows OpenSCAD's error output with the task.
+6. The plan section shows the size of the mesh and whether its surface is closed. Check the size against the requirements, then open the STL in a slicer or in Preview. A render that fails shows OpenSCAD's error output with the task.
 7. Record the model, the prompt version (`scad-v1`), the OpenSCAD version, the description, and the result (the size of the part, and whether it rendered at the first attempt) in the pull request.
 
 ## Testing the Project Composer
